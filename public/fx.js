@@ -118,9 +118,14 @@ function fxIngest(state) {
     fxLastFieldSig = null;
   }
 
-  const fresh = effects.filter((e) => e.seq > fxLastSeq && fxDescribe(e));
+  const fresh = effects.filter((e) => e.seq > fxLastSeq && (fxDescribe(e) || FX_ACTION_TYPES.has(e.type)));
   fxLastSeq = Math.max(fxLastSeq, maxSeq);
   for (const e of fresh) {
+    if (FX_ACTION_TYPES.has(e.type)) {
+      // パス・カードの受け渡し・捨て札などは、席や場の上で短い演出にする（fxPlayActions）
+      if (fxEnabled() && !document.hidden) fxActionQueue.push(e);
+      continue;
+    }
     const d = fxDescribe(e);
     fxTags.set(e.playerId, { title: d.title, theme: d.theme, at: Date.now() });
     fxHistory.push(fxHistoryEntry(e));
@@ -552,4 +557,286 @@ function fxDecorateResult(state, list) {
   });
   const me = state.finalRanking.find((r) => r.id === myPlayerId);
   setTimeout(() => fxConfetti(me && me.rank === 1 ? 220 : 130), (n - 1) * 320 + 200);
+}
+
+
+// ---------- 席と場の上の短い演出（パス・受け渡し・捨て札・流れ・時間切れ・離脱） ----------
+// 画面上部の文字ログの代わりに、「誰が・何を・誰に」したかを、その人の席と場の上で動きとして見せる。
+// 演出をオフにした端末では、従来どおり文字のポップアップ（main.js#renderLog）で伝える。
+
+const FX_ACTION_TYPES = new Set(['pass', 'flow', 'give', 'exchange', 'discard', 'bomb', 'timeout', 'leave']);
+const fxActionQueue = [];
+const FX_MINI_CARD_W = 34;
+
+function fxChipNode(playerId) {
+  return document.querySelector(`#game-top [data-player-id="${CSS.escape(String(playerId))}"]`);
+}
+
+// 画面からはみ出した位置を、画面の内側に収める
+function fxClampRect(r) {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  const cx = Math.min(w - 24, Math.max(24, r.left + r.width / 2));
+  const cy = Math.min(h - 24, Math.max(24, r.top + r.height / 2));
+  return { cx, cy, width: r.width, height: r.height };
+}
+
+function fxSeatPoint(playerId) {
+  const chip = fxChipNode(playerId);
+  if (!chip) return null;
+  return fxClampRect(chip.getBoundingClientRect());
+}
+
+// カードが行き来する場所。自分なら手札、他の人なら席
+function fxHandOrSeatPoint(playerId) {
+  if (playerId === myPlayerId) {
+    const hand = document.querySelector('#my-hand');
+    if (hand) {
+      const r = hand.getBoundingClientRect();
+      if (r.width) return fxClampRect({ left: r.left, top: r.top + r.height * 0.25, width: r.width, height: r.height * 0.5 });
+    }
+  }
+  return fxSeatPoint(playerId);
+}
+
+function fxTablePoint() {
+  const felt = document.querySelector('.table-felt');
+  const r = felt && felt.getBoundingClientRect();
+  if (r && r.width) return fxClampRect(r);
+  return { cx: window.innerWidth / 2, cy: window.innerHeight * 0.45, width: 0, height: 0 };
+}
+
+function fxPlaceAt(node, pt) {
+  node.style.left = `${pt.cx}px`;
+  node.style.top = `${pt.cy}px`;
+}
+
+// 席の上に押される判子のような表示
+function fxStamp(playerId, text, variant, sub) {
+  const pt = fxSeatPoint(playerId);
+  if (!pt) return;
+  const layer = document.querySelector('#fx-layer');
+  const node = document.createElement('div');
+  node.className = `fx-stamp fx-stamp-${variant}`;
+  if (!fxMotionAllowed()) node.classList.add('fx-still');
+  node.appendChild(Object.assign(document.createElement('span'), { className: 'fx-stamp-main', textContent: text }));
+  if (sub) node.appendChild(Object.assign(document.createElement('span'), { className: 'fx-stamp-sub', textContent: sub }));
+  fxPlaceAt(node, pt);
+  layer.appendChild(node);
+  setTimeout(() => node.remove(), 1500);
+}
+
+// 席の横に浮かぶ「+2」「-3」
+function fxFloatCount(pt, text, positive, delay = 0) {
+  if (!pt) return;
+  const layer = document.querySelector('#fx-layer');
+  const node = document.createElement('div');
+  node.className = `fx-count ${positive ? 'plus' : 'minus'}`;
+  node.textContent = text;
+  node.style.animationDelay = `${delay}ms`;
+  fxPlaceAt(node, { cx: pt.cx + 18, cy: pt.cy - 6 });
+  layer.appendChild(node);
+  setTimeout(() => node.remove(), 1400 + delay);
+}
+
+// 場の中央に出る短い文字（「場が流れた」など）
+function fxTableCaption(text, variant) {
+  const layer = document.querySelector('#fx-layer');
+  const node = document.createElement('div');
+  node.className = `fx-caption fx-caption-${variant}`;
+  if (!fxMotionAllowed()) node.classList.add('fx-still');
+  node.appendChild(Object.assign(document.createElement('span'), { textContent: text }));
+  fxPlaceAt(node, fxTablePoint());
+  layer.appendChild(node);
+  setTimeout(() => node.remove(), 1300);
+}
+
+function fxMiniCard(card) {
+  let node;
+  if (card) {
+    node = renderCardEl(card, {});
+  } else {
+    node = document.createElement('div');
+    node.className = 'card fx-card-back';
+  }
+  node.classList.add('fx-fly-card');
+  node.style.setProperty('--cw', `${FX_MINI_CARD_W}px`);
+  return node;
+}
+
+// カードを from から to へ弧を描いて飛ばす。end は 'land'（受け取る）か 'burn'（捨てて消える）
+function fxFlyCards(from, to, cards, count, end, delay = 0) {
+  if (!from || !to) return;
+  const layer = document.querySelector('#fx-layer');
+  const n = Math.min(count, 6); // 多すぎると見づらいので最大6枚まで
+  const canAnimate = fxMotionAllowed() && typeof Element.prototype.animate === 'function';
+  if (!canAnimate) return;
+  for (let i = 0; i < n; i++) {
+    const card = cards ? cards[i] : null;
+    const node = fxMiniCard(card);
+    node.style.left = '0px';
+    node.style.top = '0px';
+    layer.appendChild(node);
+    const w = FX_MINI_CARD_W;
+    const h = w * 1.46;
+    const spreadX = (i - (n - 1) / 2) * 14;
+    const x0 = from.cx - w / 2 + spreadX * 0.4;
+    const y0 = from.cy - h / 2;
+    const x1 = to.cx - w / 2 + spreadX;
+    const y1 = to.cy - h / 2;
+    const mx = (x0 + x1) / 2;
+    const my = Math.min(y0, y1) - 46 - Math.abs(x1 - x0) * 0.08; // 弧の頂点
+    const rot = (i - (n - 1) / 2) * 8;
+    const start = delay + i * 70;
+    const fly = node.animate(
+      [
+        { transform: `translate(${x0}px, ${y0}px) scale(0.55) rotate(${-20 + rot}deg)`, opacity: 0 },
+        { offset: 0.15, opacity: 1 },
+        { offset: 0.5, transform: `translate(${mx}px, ${my}px) scale(1.05) rotate(${rot * 0.5}deg)`, opacity: 1 },
+        { transform: `translate(${x1}px, ${y1}px) scale(${end === 'burn' ? 0.95 : 0.7}) rotate(${rot}deg)`, opacity: 1 },
+      ],
+      { duration: 620, delay: start, easing: 'cubic-bezier(.3,.7,.2,1)', fill: 'both' }
+    );
+    fly.onfinish = () => {
+      if (end === 'burn') {
+        const burn = node.animate(
+          [
+            { transform: `translate(${x1}px, ${y1}px) scale(0.95) rotate(${rot}deg)`, opacity: 1, filter: 'brightness(1) blur(0px)' },
+            { offset: 0.35, filter: 'brightness(1.8) sepia(1) saturate(4) hue-rotate(-20deg) blur(0px)', opacity: 1 },
+            { transform: `translate(${x1}px, ${y1 - 26}px) scale(0.5) rotate(${rot + 25}deg)`, opacity: 0, filter: 'brightness(0.4) blur(3px)' },
+          ],
+          { duration: 520, easing: 'ease-in', fill: 'forwards' }
+        );
+        burn.onfinish = () => node.remove();
+        if (i === 0) fxBurst(to.cx, to.cy, ['#ffb347', '#ff6a00', '#5a5a5a', '#ffe0b0'], 26 + n * 6);
+      } else {
+        node.remove();
+        if (i === n - 1) fxArrivePulse(to);
+      }
+    };
+  }
+}
+
+// カードが届いた席がふわっと光る
+function fxArrivePulse(pt) {
+  const layer = document.querySelector('#fx-layer');
+  const node = document.createElement('div');
+  node.className = 'fx-arrive';
+  fxPlaceAt(node, pt);
+  layer.appendChild(node);
+  setTimeout(() => node.remove(), 700);
+}
+
+// 場のカードが流れて消える（場が空になったときに main.js#renderField から呼ぶ）
+function fxSweepField(oldCardNodes) {
+  if (!fxMotionAllowed() || typeof Element.prototype.animate !== 'function') return;
+  const layer = document.querySelector('#fx-layer');
+  oldCardNodes.forEach((src, i) => {
+    const r = src.getBoundingClientRect();
+    if (!r.width) return;
+    const node = src.cloneNode(true);
+    node.classList.add('fx-swept');
+    node.style.setProperty('--cw', `${r.width}px`);
+    node.style.left = `${r.left}px`;
+    node.style.top = `${r.top}px`;
+    layer.appendChild(node);
+    const a = node.animate(
+      [
+        { transform: 'translate(0, 0) rotate(0deg)', opacity: 1 },
+        { offset: 0.25, transform: 'translate(-10px, -4px) rotate(-3deg)', opacity: 1 },
+        { transform: `translate(${window.innerWidth * 0.55}px, ${-30 - i * 6}px) rotate(${24 + i * 6}deg)`, opacity: 0 },
+      ],
+      { duration: 640, delay: i * 40, easing: 'cubic-bezier(.5,0,.8,.4)', fill: 'forwards' }
+    );
+    a.onfinish = () => node.remove();
+  });
+  const streak = document.createElement('div');
+  streak.className = 'fx-flow-streak';
+  fxPlaceAt(streak, fxTablePoint());
+  layer.appendChild(streak);
+  setTimeout(() => streak.remove(), 800);
+}
+
+// Qボンバーで指定された数字が場の中央で弾ける
+function fxBombNumbers(numbers) {
+  const layer = document.querySelector('#fx-layer');
+  const node = document.createElement('div');
+  node.className = 'fx-bomb';
+  if (!fxMotionAllowed()) node.classList.add('fx-still');
+  numbers.forEach((n, i) => {
+    const tok = document.createElement('span');
+    tok.className = 'fx-bomb-num';
+    tok.textContent = RANK_LABEL[n] || String(n);
+    tok.style.animationDelay = `${i * 110}ms`;
+    node.appendChild(tok);
+  });
+  const pt = fxTablePoint();
+  fxPlaceAt(node, pt);
+  layer.appendChild(node);
+  setTimeout(() => fxBurst(pt.cx, pt.cy, FX_THEMES.orange.particle, 90), 520 + numbers.length * 110);
+  setTimeout(() => node.remove(), 1500 + numbers.length * 110);
+}
+
+const FX_TIMEOUT_SUB = {
+  pass: '自動でパス',
+  play: '自動で出した',
+  qbomber: '数字を自動で選んだ',
+  sevenGive: '自動で渡した',
+  tenDiscard: '自動で捨てた',
+  classExchange: '自動で返した',
+};
+
+// renderGame の最後に呼ぶ。たまった演出を少しずつずらして再生する
+function fxPlayActions() {
+  if (fxActionQueue.length === 0) return;
+  const batch = fxActionQueue.splice(0, fxActionQueue.length);
+  const timedOutPass = new Set(batch.filter((e) => e.type === 'timeout' && e.what === 'pass').map((e) => e.playerId));
+  const hasBomb = batch.some((e) => e.type === 'bomb');
+  let step = 0;
+  for (const e of batch) {
+    const delay = step * 90;
+    switch (e.type) {
+      case 'pass':
+        if (timedOutPass.has(e.playerId)) break; // 時間切れの判子にまとめる
+        setTimeout(() => fxStamp(e.playerId, 'パス', 'pass'), delay);
+        step++;
+        break;
+      case 'timeout':
+        setTimeout(() => fxStamp(e.playerId, '時間切れ', 'timeout', FX_TIMEOUT_SUB[e.what] || ''), delay);
+        step++;
+        break;
+      case 'leave':
+        setTimeout(() => fxStamp(e.playerId, '離脱', 'leave'), delay);
+        step++;
+        break;
+      case 'flow':
+        setTimeout(() => fxTableCaption('場が流れた', 'flow'), delay);
+        break;
+      case 'give':
+      case 'exchange': {
+        const from = fxHandOrSeatPoint(e.playerId);
+        const to = fxHandOrSeatPoint(e.toPlayerId);
+        const d0 = delay;
+        if (e.type === 'exchange') setTimeout(() => fxStamp(e.playerId, e.kind === 'tribute' ? '献上' : '返却', 'exchange'), d0);
+        fxFlyCards(from, to, e.cards || null, e.count, 'land', d0);
+        fxFloatCount(fxSeatPoint(e.playerId), `-${e.count}`, false, d0);
+        fxFloatCount(fxSeatPoint(e.toPlayerId), `+${e.count}`, true, d0 + 620);
+        step++;
+        break;
+      }
+      case 'bomb':
+        if (Array.isArray(e.numbers) && e.numbers.length) setTimeout(() => fxBombNumbers(e.numbers), delay);
+        break;
+      case 'discard': {
+        // Qボンバーの廃棄は、指定数字が弾けたあとに全員の席から一斉に飛ばす
+        const d0 = e.reason === 'qbomber' && hasBomb ? 700 + step * 60 : delay;
+        fxFlyCards(fxHandOrSeatPoint(e.playerId), fxTablePoint(), e.cards || null, e.count, 'burn', d0);
+        fxFloatCount(fxSeatPoint(e.playerId), `-${e.count}`, false, d0);
+        step++;
+        break;
+      }
+      default:
+        break;
+    }
+  }
 }

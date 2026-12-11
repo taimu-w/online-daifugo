@@ -128,7 +128,7 @@
     <!-- 直近の特殊効果「誰が・何をしたか」（fx.js が描画） -->
     <div class="fx-history" id="fx-history"></div>
     <div id="special-banner" class="special-banner hidden"></div>
-    <div class="table-felt"><div id="field-cards" class="field-cards"></div></div>
+    <div class="table-felt"><div id="field-cards" class="field-cards"></div><div id="field-owner" class="field-owner hidden"></div></div>
 
     <!-- 7わたし・10捨て・カード交換は手札から選ぶため、モーダルではなく中央エリア内のパネルとして表示する
          （手札エリアと重ならないので、スマホ横向きでもカードの選び直し・追加選択ができる） -->
@@ -163,6 +163,7 @@
       <div id="turn-indicator" class="turn-indicator"></div>
       <div class="timer-bar"><div id="timer-fill" class="timer-fill"></div></div>
     </div>
+    <!-- 演出をオフにした端末だけで使う文字のログ -->
     <div id="log-popup" class="log-popup"></div>
   </main>
 

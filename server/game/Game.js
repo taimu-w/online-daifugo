@@ -125,13 +125,19 @@ class Game extends EventEmitter {
     if (this.log.length > 200) this.log.shift();
   }
 
-  // 演出用イベントを積む。type は 'revolution' | 'revolutionReturn' | 'eightCut' | 'jback' | 'spade3' |
-  // 'shibari' | 'qbomber' | 'sevenGive' | 'tenDiscard' | 'agari' | 'foul'（詳細は docs/SOCKET_API.md）。
-  // 判定には一切使わない表示専用の情報なので、手札の中身など他人に見せてはいけない情報は入れないこと。
-  _pushEffect(type, playerId, detail = {}) {
+  // 演出用イベントを積む。種類と中身は docs/SOCKET_API.md の Effect を参照。
+  // 判定には一切使わない表示専用の情報。カードの中身など一部の人にしか見せない情報は
+  // visibleTo（見せる相手のID配列）と publicDetail（それ以外の人に見せる中身）で出し分ける。
+  _pushEffect(type, playerId, detail = {}, { visibleTo = null, publicDetail = null } = {}) {
     this.effectSeq += 1;
-    this.effects.push({ seq: this.effectSeq, type, playerId, at: Date.now(), ...detail });
-    if (this.effects.length > 30) this.effects.shift();
+    this.effects.push({ seq: this.effectSeq, type, playerId, at: Date.now(), detail, visibleTo, publicDetail });
+    if (this.effects.length > 60) this.effects.shift();
+  }
+
+  _effectForViewer(e, viewerId) {
+    const hidden = e.visibleTo && !e.visibleTo.includes(viewerId);
+    const detail = hidden ? (e.publicDetail || {}) : e.detail;
+    return { seq: e.seq, type: e.type, playerId: e.playerId, at: e.at, ...detail };
   }
 
   _logForViewer(entry, viewerId) {
@@ -213,7 +219,7 @@ class Game extends EventEmitter {
       pendingAction: this.pendingAction,
       myHand: viewerId ? sortHand(this.getPlayer(viewerId)?.hand || []) : [],
       log: this.log.slice(-30).map((e) => this._logForViewer(e, viewerId)),
-      effects: this.effects.slice(-10),
+      effects: this.effects.slice(-24).map((e) => this._effectForViewer(e, viewerId)),
       ended: this.ended,
       finalRanking: this.ended ? this._rankingSummary() : null,
       loserReveal: this.ended ? this.loserReveal : null,
@@ -417,6 +423,10 @@ class Game extends EventEmitter {
         visibleTo: [giver.id, receiver.id],
         publicMessage: `【カード交換】${giver.name} → ${receiver.name} へ ${taken.length}枚を献上`,
       });
+      this._pushEffect('exchange', giver.id, { toPlayerId: receiver.id, count: taken.length, kind: 'tribute', cards: taken.map((c) => ({ id: c.id, suit: c.suit, rank: c.rank, joker: c.joker })) }, {
+        visibleTo: [giver.id, receiver.id],
+        publicDetail: { toPlayerId: receiver.id, count: taken.length, kind: 'tribute' },
+      });
     }
   }
 
@@ -474,6 +484,10 @@ class Game extends EventEmitter {
     this._pushLog(`【カード交換】${chooser.name} → ${target.name} へ ${moved.map((c) => cardLabel(c)).join('、')} を返却`, {
       visibleTo: [chooser.id, target.id],
       publicMessage: `【カード交換】${chooser.name} → ${target.name} へ ${moved.length}枚を返却`,
+    });
+    this._pushEffect('exchange', chooser.id, { toPlayerId: target.id, count: moved.length, kind: 'return', cards: moved.map((c) => ({ id: c.id, suit: c.suit, rank: c.rank, joker: c.joker })) }, {
+      visibleTo: [chooser.id, target.id],
+      publicDetail: { toPlayerId: target.id, count: moved.length, kind: 'return' },
     });
   }
 
@@ -554,12 +568,16 @@ class Game extends EventEmitter {
   _applyQBomber(numbers) {
     const numSet = new Set(numbers);
     this._pushLog(`指定数字: ${numbers.map((n) => rankLabel(n)).join(', ')} → 全員が廃棄`);
+    this._pushEffect('bomb', this.pendingAction ? this.pendingAction.by : (this.finalContext ? this.finalContext.playerId : null), { numbers: numbers.slice() });
     for (const p of this.players) {
       if (p.status !== 'active') continue;
       const before = p.hand.length;
       p.hand = p.hand.filter((c) => !(!c.joker && numSet.has(c.rank)));
       const discarded = before - p.hand.length;
-      if (discarded > 0) this._pushLog(`${p.name} が${discarded}枚廃棄`);
+      if (discarded > 0) {
+        this._pushLog(`${p.name} が${discarded}枚廃棄`);
+        this._pushEffect('discard', p.id, { count: discarded, reason: 'qbomber' });
+      }
     }
     // 廃棄で0枚になったプレイヤーをあがり処理（反則判定なし）
     this._checkZeroHandAgariForAll();
@@ -614,6 +632,10 @@ class Game extends EventEmitter {
         visibleTo: [giver.id, target.id],
         publicMessage: `${giver.name} → ${target.name} へ ${cards.length}枚 渡しました`,
       });
+      this._pushEffect('give', giver.id, { toPlayerId: target.id, count: cards.length, cards: cards.map((c) => ({ id: c.id, suit: c.suit, rank: c.rank, joker: c.joker })) }, {
+        visibleTo: [giver.id, target.id],
+        publicDetail: { toPlayerId: target.id, count: cards.length },
+      });
     }
     if (giver.hand.length === 0) {
       this._finishPlayer(giver.id, { legit: true });
@@ -646,6 +668,7 @@ class Game extends EventEmitter {
     discarder.hand = discarder.hand.filter((c) => !idSet.has(c.id));
     if (discarded.length > 0) {
       this._pushLog(`${discarder.name} が10捨てで ${discarded.map((c) => cardLabel(c)).join(', ')} を捨てました`);
+      this._pushEffect('discard', discarder.id, { count: discarded.length, reason: 'ten', cards: discarded.map((c) => ({ id: c.id, suit: c.suit, rank: c.rank, joker: c.joker })) });
     }
     if (discarder.hand.length === 0) {
       this._finishPlayer(discarder.id, { legit: true });
@@ -658,6 +681,7 @@ class Game extends EventEmitter {
       const shuffled = ALL_NORMAL_RANKS.slice().sort(() => Math.random() - 0.5);
       const numbers = shuffled.slice(0, this.pendingAction.count);
       this._pushLog('Qボンバー：時間切れのためランダム選択');
+      this._pushEffect('timeout', this.pendingAction.by, { what: 'qbomber' });
       this._applyQBomber(numbers);
       this.pendingAction = null;
       this._advancePendingQueue();
@@ -671,6 +695,7 @@ class Game extends EventEmitter {
         allocation.push({ cardId: card.id, toPlayerId: target.id });
       }
       this._pushLog('7わたし：時間切れのためランダム配布');
+      this._pushEffect('timeout', this.pendingAction.by, { what: 'sevenGive' });
       this._applySevenGive(giver, allocation);
       this.pendingAction = null;
       this._advancePendingQueue();
@@ -679,6 +704,7 @@ class Game extends EventEmitter {
       const shuffled = discarder.hand.slice().sort(() => Math.random() - 0.5);
       const cardIds = shuffled.slice(0, this.pendingAction.count).map((c) => c.id);
       this._pushLog('10捨て：時間切れのためランダム選択');
+      this._pushEffect('timeout', this.pendingAction.by, { what: 'tenDiscard' });
       this._applyTenDiscard(discarder, cardIds);
       this.pendingAction = null;
       this._advancePendingQueue();
@@ -686,6 +712,7 @@ class Game extends EventEmitter {
       const chooser = this.getPlayer(this.pendingAction.by);
       const weakest = this._takeWeakestCards(chooser.hand, this.pendingAction.count);
       this._pushLog('カード交換：時間切れのため自動選択');
+      this._pushEffect('timeout', this.pendingAction.by, { what: 'classExchange' });
       this._applyClassExchangeReturn(chooser, this.pendingAction.targetId, weakest.map((c) => c.id));
       this.pendingAction = null;
       this._advanceExchangeQueue();
@@ -730,7 +757,7 @@ class Game extends EventEmitter {
     p.rank = this.nextBottomRank;
     this.nextBottomRank -= 1;
     this._pushLog(`${p.name} が${reason === 'foul' ? '反則負け' : '離脱'}しました（${p.rank}位）`);
-    if (reason === 'foul') this._pushEffect('foul', p.id, { rank: p.rank });
+    this._pushEffect(reason === 'foul' ? 'foul' : 'leave', p.id, { rank: p.rank });
     if (this.field.ownerId === playerId) {
       // 場の所有者が抜けた場合、場は流れた扱いにする
       this._flowField();
@@ -829,6 +856,7 @@ class Game extends EventEmitter {
 
     this._clearTurnTimer();
     this._pushLog(`${player.name} がパスしました。`);
+    this._pushEffect('pass', player.id);
     this.passCount += 1;
 
     const active = this.getActivePlayers();
@@ -841,6 +869,7 @@ class Game extends EventEmitter {
       const nextId = ownerActive ? ownerId : this._nextActivePlayerId(playerId);
       this.currentPlayerId = nextId;
       this._pushLog('場が流れました。');
+      this._pushEffect('flow', nextId);
     } else {
       this.currentPlayerId = this._nextActivePlayerId(playerId);
     }
@@ -857,11 +886,13 @@ class Game extends EventEmitter {
     if (!player) return;
     if (this.field.hand) {
       this._pushLog(`${player.name} は時間切れのため自動パスしました。`);
+      this._pushEffect('timeout', player.id, { what: 'pass' });
       this.pass(playerId);
     } else {
       // 場が空：最弱の単騎を自動で出す
       const lowest = player.hand.filter((c) => !c.joker).sort((a, b) => a.rank - b.rank)[0] || player.hand[0];
       this._pushLog(`${player.name} は時間切れのため自動でカードを出しました。`);
+      this._pushEffect('timeout', player.id, { what: 'play' });
       if (lowest) this.playCards(playerId, [lowest.id]);
     }
   }

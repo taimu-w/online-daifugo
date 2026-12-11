@@ -531,6 +531,7 @@ function renderGame(state) {
   }
   renderStairsJokerModal();
   fxPlayNext();
+  fxPlayActions();
 }
 
 // ---------- 階段ジョーカー役割選択 モーダル ----------
@@ -670,11 +671,32 @@ function renderField(state, freshEffects) {
   // 場のカードが変わったときだけ描き直す（毎回作り直すと、出たときのアニメーションが状態更新のたびに繰り返されるため）
   if (!fxFieldChanged(state)) return;
   const wrap = $('#field-cards');
+  // 場が流れて空になるときは、残っていたカードが流れて消える演出を出す
+  if (state.field.cards.length === 0 && wrap.children.length > 0) fxSweepField(Array.from(wrap.children));
   wrap.innerHTML = '';
   for (const c of state.field.cards) {
     wrap.appendChild(renderCardEl(c, { fieldCard: true }));
   }
+  renderFieldOwner(state);
   fxAnimateFieldCards(wrap, state, freshEffects);
+}
+
+// 場のカードの下に「誰が出したか」を出す
+function renderFieldOwner(state) {
+  const plate = $('#field-owner');
+  plate.innerHTML = '';
+  const owner = state.field.ownerId && state.players.find((p) => p.id === state.field.ownerId);
+  if (!owner || state.field.cards.length === 0) {
+    plate.classList.add('hidden');
+    return;
+  }
+  const face = el('div', 'avatar field-owner-avatar');
+  applyAvatarVisual(face, avatarForPlayer(owner.id), owner.name, owner.id);
+  const name = el('span', 'field-owner-name', owner.id === myPlayerId ? 'あなた' : owner.name);
+  plate.append(face, name, el('span', 'field-owner-verb', 'が出した'));
+  plate.classList.remove('hidden', 'fx-plate-in');
+  void plate.offsetWidth;
+  plate.classList.add('fx-plate-in');
 }
 
 function renderTimer(state) {
@@ -741,6 +763,8 @@ function renderLog(state) {
   }
   const newEntries = log.slice(lastLogLen);
   lastLogLen = log.length;
+  // 演出がオンの端末では、文字のログは出さずに席や場の上の演出で伝える（fx.js#fxPlayActions）
+  if (fxEnabled()) return;
   for (const entry of newEntries) showLogPopup(entry.message);
 }
 
@@ -851,7 +875,153 @@ function layoutHand(wrap, cardEls) {
   }
   // 再描画で横スクロール位置が先頭に戻ってしまわないようにする
   wrap.scrollLeft = scrollLeft;
+  // 手札が横にはみ出してスクロールが必要なときは、なぞって広げる操作を止めてスクロールを優先する
+  wrap.classList.toggle('can-spread', wrap.scrollWidth <= wrap.clientWidth + 1);
+  // なぞっている最中に状態更新で描き直されても、広がりを保つ
+  if (handSpread && handSpread.active) applyHandSpread(wrap, handSpread.x, handSpread.y);
 }
+
+// ---------- 手札をなぞったときの広がり ----------
+// 指（PCではマウス）の近くのカードの間隔を広げ、離れたカードを詰める。全体の幅は変えないので、手札がはみ出さない。
+// 位置は CSS の translate（--spread-x）だけで動かすので、選択の持ち上げ（transform）とは干渉しない。
+// 指でなぞったあとに離すと、そのとき指の下で浮いているカードを選ぶ。
+const HAND_SPREAD_START_PX = 6; // 指がこれ以上横に動いたら「なぞっている」とみなす
+let handSpread = null; // { pointerId, type, startX, startY, x, y, active }
+let handSuppressClickUntil = 0;
+let handSyntheticClick = false;
+
+function handSpreadRows(wrap) {
+  return wrap.classList.contains('multi-rows') ? Array.from(wrap.querySelectorAll('.hand-row')) : [wrap];
+}
+
+function handRowCards(row) {
+  return Array.from(row.children).filter((c) => c.classList.contains('card'));
+}
+
+function resetHandSpreadRow(row) {
+  for (const c of handRowCards(row)) {
+    c.style.removeProperty('--spread-x');
+    c.classList.remove('hand-focus');
+  }
+}
+
+function clearHandSpread(wrap) {
+  for (const row of handSpreadRows(wrap)) resetHandSpreadRow(row);
+  wrap.classList.remove('spreading');
+}
+
+// 指のある行のカードだけを広げ、浮かせたカード（指の下のカード）を返す
+function applyHandSpread(wrap, x, y) {
+  const rows = handSpreadRows(wrap);
+  let target = rows[0];
+  if (rows.length > 1) {
+    let best = Infinity;
+    for (const r of rows) {
+      const rr = r.getBoundingClientRect();
+      const d = y < rr.top ? rr.top - y : y > rr.bottom ? y - rr.bottom : 0;
+      if (d < best) { best = d; target = r; }
+    }
+  }
+  let focused = null;
+  for (const row of rows) {
+    const cards = handRowCards(row);
+    if (row !== target || cards.length < 2) { resetHandSpreadRow(row); continue; }
+    const n = cards.length;
+    const W = cards[0].offsetWidth;
+    const base0 = cards[0].offsetLeft; // offsetLeft は translate の影響を受けないので、元の並びの位置が取れる
+    const step = (cards[n - 1].offsetLeft - base0) / (n - 1);
+    if (!(step > 0) || !W) { resetHandSpreadRow(row); continue; }
+    const rr = row.getBoundingClientRect();
+    const px = x - (rr.left + row.clientLeft - row.scrollLeft) - base0;
+
+    // 指の近くの間隔をカード幅の8割ほどまで広げ、そのぶん遠くを詰める（合計の幅は変えない）
+    const gaps = n - 1;
+    const total = gaps * step;
+    const gMax = Math.min(W * 0.8, step * 2.8);
+    const sigma = Math.max(step * 1.4, W * 0.45);
+    const near = [];
+    let E = 0;
+    for (let i = 0; i < gaps; i++) {
+      const d = (i + 0.5) * step - px;
+      const k = Math.exp(-(d * d) / (sigma * sigma));
+      near.push(k);
+      E += k;
+    }
+    let A = 0;
+    if (gMax > step * 1.12) {
+      const denom = total - gMax * E;
+      A = denom > 0 ? (gMax * gaps - total) / denom : 6;
+      A = clampNum(A, 0, 6);
+    }
+    const sumW = gaps + A * E;
+    let pos = 0;
+    const positions = [0];
+    for (let i = 0; i < gaps; i++) {
+      pos += ((1 + A * near[i]) * total) / sumW;
+      positions.push(pos);
+    }
+    let focusIndex = n - 1;
+    for (let i = 0; i < gaps; i++) {
+      if (px < positions[i + 1]) { focusIndex = i; break; }
+    }
+    if (px < 0) focusIndex = 0;
+    cards.forEach((c, i) => {
+      c.style.setProperty('--spread-x', `${(positions[i] - i * step).toFixed(1)}px`);
+      c.classList.toggle('hand-focus', i === focusIndex && px >= -4 && px <= positions[n - 1] + W + 4);
+    });
+    focused = cards[focusIndex];
+  }
+  wrap.classList.add('spreading');
+  return focused;
+}
+
+const handWrapEl = $('#my-hand');
+handWrapEl.addEventListener('pointerdown', (e) => {
+  if (e.pointerType === 'mouse' || !handWrapEl.classList.contains('can-spread')) return;
+  handSpread = { pointerId: e.pointerId, type: e.pointerType, startX: e.clientX, startY: e.clientY, x: e.clientX, y: e.clientY, active: false };
+});
+handWrapEl.addEventListener('pointermove', (e) => {
+  if (!handWrapEl.classList.contains('can-spread')) return;
+  if (e.pointerType === 'mouse') {
+    // PCはマウスを乗せるだけで広げる（選ぶのは通常のクリック）
+    applyHandSpread(handWrapEl, e.clientX, e.clientY);
+    return;
+  }
+  if (!handSpread || handSpread.pointerId !== e.pointerId) return;
+  handSpread.x = e.clientX;
+  handSpread.y = e.clientY;
+  if (!handSpread.active) {
+    if (Math.abs(e.clientX - handSpread.startX) < HAND_SPREAD_START_PX) return;
+    handSpread.active = true;
+    try { handWrapEl.setPointerCapture(e.pointerId); } catch { /* noop */ }
+  }
+  applyHandSpread(handWrapEl, e.clientX, e.clientY);
+});
+function endHandSpread(e, pick) {
+  if (!handSpread || handSpread.pointerId !== e.pointerId) return;
+  const wasActive = handSpread.active;
+  const focused = wasActive && pick ? handWrapEl.querySelector('.card.hand-focus') : null;
+  handSpread = null;
+  try { handWrapEl.releasePointerCapture(e.pointerId); } catch { /* noop */ }
+  if (!wasActive) return;
+  handSuppressClickUntil = Date.now() + 450; // なぞり終わりのブラウザ由来のクリックで二重に選ばないようにする
+  clearHandSpread(handWrapEl);
+  if (focused) {
+    handSyntheticClick = true;
+    try { focused.click(); } finally { handSyntheticClick = false; }
+  }
+}
+handWrapEl.addEventListener('pointerup', (e) => endHandSpread(e, true));
+handWrapEl.addEventListener('pointercancel', (e) => endHandSpread(e, false));
+handWrapEl.addEventListener('pointerleave', (e) => {
+  if (e.pointerType === 'mouse') clearHandSpread(handWrapEl);
+});
+handWrapEl.addEventListener('click', (e) => {
+  if (!handSyntheticClick && Date.now() < handSuppressClickUntil) {
+    e.stopPropagation();
+    e.preventDefault();
+  }
+}, true);
 
 // 直前にタップしたカード。持ち上げアニメーションはこのカードにだけ付ける
 let handJustToggled = null;

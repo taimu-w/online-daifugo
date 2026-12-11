@@ -99,7 +99,7 @@
   pendingAction: PendingAction | null,
   myHand: Card[],                 // 自分の手札のみ。他人の手札は handCount しか見えない
   log: { message: string, at: number }[],  // 直近30件。7わたし・カード交換のログは当事者以外には「◯枚」表記に差し替えられる（件数は全員同じ）
-  effects: Effect[],              // 直近10件の特殊効果イベント（演出と「誰が何をしたか」の表示用）
+  effects: Effect[],              // 直近24件の演出イベント（特殊効果と、パス・受け渡し・捨て札などの行動。「誰が何をしたか」の表示用）
   ended: boolean,
   finalRanking: { id, name, rank, status }[] | null,  // ended時のみ
   loserReveal: { playerId, name, cards: Card[] } | null,  // ended時、最下位が残していた手札（全員に公開）。手札0枚で終局した場合はnull
@@ -112,19 +112,27 @@
 {
   seq: number,        // ゲーム内で単調増加する通し番号。クライアントは前回見た seq より大きいものだけ演出する
   type: 'revolution'|'revolutionReturn'|'eightCut'|'jback'|'shibari'|'qbomber'
-      | 'sevenGive'|'tenDiscard'|'spade3'|'agari'|'foul',
-  playerId: string,   // 効果を起こしたプレイヤー
+      | 'sevenGive'|'tenDiscard'|'spade3'|'agari'|'foul'
+      // 以下は席と場の上の小さな演出（カットインは出さない）
+      | 'pass'|'flow'|'give'|'exchange'|'discard'|'bomb'|'timeout'|'leave',
+  playerId: string,   // 効果を起こしたプレイヤー（flow は次に出す人）
   at: number,         // Date.now()
   // type ごとの補足（あるものだけ）
   stairs?: boolean,   // revolution / revolutionReturn: 階段での革命か
   active?: boolean,   // jback: Jバックが始まったか（false は終了）
   suits?: string[],   // shibari: 縛られたスート
   count?: number,     // qbomber: 指定した数字の数 / sevenGive・tenDiscard: 枚数
-  rank?: number,      // agari / foul: 順位
+  rank?: number,      // agari / foul / leave: 順位
+  toPlayerId?: string, // give / exchange: 受け取った人
+  kind?: 'tribute'|'return', // exchange: 献上か返却か
+  cards?: Card[],     // give / exchange: 当事者2人にだけ入る。discard（10捨て）: 全員に入る
+  reason?: 'ten'|'qbomber', // discard: 10捨てか、Qボンバーで捨てさせられたか
+  numbers?: number[], // bomb: Qボンバーで指定した数字
+  what?: 'pass'|'play'|'qbomber'|'sevenGive'|'tenDiscard'|'classExchange', // timeout: 時間切れで自動で行われたこと
 }
 ```
 
-- 表示専用のデータで、ルール判定には使わない。`Game#_pushEffect` が各効果の確定時に積み、最大30件を保持して `getPublicState` で直近10件を返す。
+- 表示専用のデータで、ルール判定には使わない。`Game#_pushEffect(type, playerId, detail, { visibleTo, publicDetail })` が各効果の確定時に積み、最大60件を保持して `getPublicState` で直近24件を返す。`visibleTo` に含まれない人には `detail` の代わりに `publicDetail` を返す（7わたし・カード交換で渡したカードの中身は当事者2人だけに見せ、他の人には枚数だけを見せる）。
 - クライアント（`public/fx.js`）は読み込み直後の最初の状態では演出を再生せず seq だけ覚える（リロード時に過去の演出がまとめて流れないようにするため）。新しいゲームで seq が小さくなったらリセットする。
 
 ### PendingAction
