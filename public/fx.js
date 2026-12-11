@@ -567,6 +567,9 @@ function fxDecorateResult(state, list) {
 const FX_ACTION_TYPES = new Set(['pass', 'flow', 'give', 'exchange', 'discard', 'bomb', 'timeout', 'leave']);
 const fxActionQueue = [];
 const FX_MINI_CARD_W = 34;
+// 捨て札は、場に並べて誰の何のカードか見せてから燃やす（全員が気付けるよう長めにする）
+const FX_BURN_HOLD_MS = 1100;  // 場に着いてから燃え始めるまで
+const FX_BURN_MS = 1700;       // 燃え始めてから消えるまで
 
 function fxChipNode(playerId) {
   return document.querySelector(`#game-top [data-player-id="${CSS.escape(String(playerId))}"]`);
@@ -665,12 +668,13 @@ function fxMiniCard(card) {
 }
 
 // カードを from から to へ弧を描いて飛ばす。end は 'land'（受け取る）か 'burn'（捨てて消える）
-function fxFlyCards(from, to, cards, count, end, delay = 0) {
+function fxFlyCards(from, to, cards, count, end, delay = 0, label = '') {
   if (!from || !to) return;
   const layer = document.querySelector('#fx-layer');
   const n = Math.min(count, 6); // 多すぎると見づらいので最大6枚まで
   const canAnimate = fxMotionAllowed() && typeof Element.prototype.animate === 'function';
   if (!canAnimate) return;
+  if (end === 'burn' && label) fxBurnLabel(to, label, delay + 620 + (n - 1) * 70);
   for (let i = 0; i < n; i++) {
     const card = cards ? cards[i] : null;
     const node = fxMiniCard(card);
@@ -699,22 +703,46 @@ function fxFlyCards(from, to, cards, count, end, delay = 0) {
     );
     fly.onfinish = () => {
       if (end === 'burn') {
+        // 着地後しばらく並べて見せ、縁から赤く焦げて、煙を上げながら燃え尽きる
+        const base = `translate(${x1}px, ${y1}px) scale(0.95) rotate(${rot}deg)`;
         const burn = node.animate(
           [
-            { transform: `translate(${x1}px, ${y1}px) scale(0.95) rotate(${rot}deg)`, opacity: 1, filter: 'brightness(1) blur(0px)' },
-            { offset: 0.35, filter: 'brightness(1.8) sepia(1) saturate(4) hue-rotate(-20deg) blur(0px)', opacity: 1 },
-            { transform: `translate(${x1}px, ${y1 - 26}px) scale(0.5) rotate(${rot + 25}deg)`, opacity: 0, filter: 'brightness(0.4) blur(3px)' },
+            { transform: base, opacity: 1, filter: 'brightness(1) sepia(0) blur(0px)' },
+            { offset: 0.12, transform: `translate(${x1}px, ${y1 - 4}px) scale(1.02) rotate(${rot}deg)`, filter: 'brightness(1.15) sepia(0.2) blur(0px)', opacity: 1 },
+            { offset: 0.4, transform: base, filter: 'brightness(1.4) sepia(0.6) saturate(2) blur(0px)', opacity: 1 },
+            { offset: 0.65, filter: 'brightness(1.9) sepia(1) saturate(4) hue-rotate(-20deg) blur(0px)', opacity: 1 },
+            { offset: 0.85, transform: `translate(${x1}px, ${y1 - 14}px) scale(0.8) rotate(${rot + 12}deg)`, filter: 'brightness(0.8) sepia(1) saturate(3) hue-rotate(-30deg) blur(1px)', opacity: 0.8 },
+            { transform: `translate(${x1}px, ${y1 - 34}px) scale(0.5) rotate(${rot + 25}deg)`, opacity: 0, filter: 'brightness(0.3) blur(4px)' },
           ],
-          { duration: 520, easing: 'ease-in', fill: 'forwards' }
+          { duration: FX_BURN_HOLD_MS + FX_BURN_MS, easing: 'linear', fill: 'forwards' }
         );
         burn.onfinish = () => node.remove();
-        if (i === 0) fxBurst(to.cx, to.cy, ['#ffb347', '#ff6a00', '#5a5a5a', '#ffe0b0'], 26 + n * 6);
+        if (i === 0) {
+          const embers = ['#ffb347', '#ff6a00', '#5a5a5a', '#ffe0b0'];
+          // 燃え始め・燃え盛り・燃え尽きの3回に分けて火の粉を出す
+          setTimeout(() => fxBurst(to.cx, to.cy, embers, 14 + n * 3), FX_BURN_HOLD_MS * 0.6);
+          setTimeout(() => fxBurst(to.cx, to.cy, embers, 26 + n * 6), FX_BURN_HOLD_MS + FX_BURN_MS * 0.3);
+          setTimeout(() => fxBurst(to.cx, to.cy - 20, ['#ff8a3d', '#6b6b6b', '#8a8a8a'], 18 + n * 4), FX_BURN_HOLD_MS + FX_BURN_MS * 0.75);
+        }
       } else {
         node.remove();
         if (i === n - 1) fxArrivePulse(to);
       }
     };
   }
+}
+
+// 燃えているカードの下に「誰のカードか」を出す
+function fxBurnLabel(pt, text, delay) {
+  const layer = document.querySelector('#fx-layer');
+  const node = document.createElement('div');
+  node.className = 'fx-burn-label';
+  node.textContent = text;
+  node.style.animationDelay = `${delay}ms`;
+  node.style.setProperty('--burn-total', `${FX_BURN_HOLD_MS + FX_BURN_MS}ms`);
+  fxPlaceAt(node, { cx: pt.cx, cy: pt.cy + FX_MINI_CARD_W * 0.73 + 16 });
+  layer.appendChild(node);
+  setTimeout(() => node.remove(), delay + FX_BURN_HOLD_MS + FX_BURN_MS + 200);
 }
 
 // カードが届いた席がふわっと光る
@@ -792,6 +820,9 @@ function fxPlayActions() {
   const batch = fxActionQueue.splice(0, fxActionQueue.length);
   const timedOutPass = new Set(batch.filter((e) => e.type === 'timeout' && e.what === 'pass').map((e) => e.playerId));
   const hasBomb = batch.some((e) => e.type === 'bomb');
+  const discards = batch.filter((e) => e.type === 'discard');
+  const discardTotal = discards.length;
+  const discardIndex = new Map(discards.map((e, i) => [e, i]));
   let step = 0;
   for (const e of batch) {
     const delay = step * 90;
@@ -828,9 +859,17 @@ function fxPlayActions() {
         if (Array.isArray(e.numbers) && e.numbers.length) setTimeout(() => fxBombNumbers(e.numbers), delay);
         break;
       case 'discard': {
-        // Qボンバーの廃棄は、指定数字が弾けたあとに全員の席から一斉に飛ばす
-        const d0 = e.reason === 'qbomber' && hasBomb ? 700 + step * 60 : delay;
-        fxFlyCards(fxHandOrSeatPoint(e.playerId), fxTablePoint(), e.cards || null, e.count, 'burn', d0);
+        // Qボンバーの廃棄は、指定数字が弾けたあとに全員の席から一斉に飛ばす。
+        // 何人分も重ならないよう、場の上で横にずらして並べる
+        const isBomb = e.reason === 'qbomber';
+        const d0 = isBomb && hasBomb ? 700 + step * 60 : delay;
+        const table = fxTablePoint();
+        const k = discardIndex.get(e) || 0;
+        const offset = (k - (discardTotal - 1) / 2) * Math.min(96, (window.innerWidth * 0.8) / Math.max(1, discardTotal));
+        const to = { ...table, cx: table.cx + offset };
+        const name = fxPlayerName(e.playerId);
+        const label = name ? `${name}が${e.count}枚捨てた` : `${e.count}枚捨てた`;
+        fxFlyCards(fxHandOrSeatPoint(e.playerId), to, e.cards || null, e.count, 'burn', d0, label);
         fxFloatCount(fxSeatPoint(e.playerId), `-${e.count}`, false, d0);
         step++;
         break;
