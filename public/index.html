@@ -53,8 +53,9 @@
     <button id="btn-join-room" class="btn btn-secondary">ルームに参加する</button>
 
     <!-- PWA: Androidはインストールボタン、iOS Safariは「ホーム画面に追加」の案内を出す -->
+    <button id="btn-fullscreen-home" class="btn btn-ghost fullscreen-btn hidden" type="button">⛶ 全画面で遊ぶ</button>
     <button id="btn-install" class="btn btn-ghost install-btn hidden">📲 アプリとしてインストール</button>
-    <p id="ios-install-hint" class="install-hint hidden">📲 Safariの共有ボタン（□に↑のアイコン）→「ホーム画面に追加」で、アプリとして全画面で遊べます</p>
+    <p class="install-hint ios-install-hint hidden">📲 iPhoneで全画面にするには<br>① Safariの共有ボタン（□に↑のアイコン）をタップ<br>②「ホーム画面に追加」を選ぶ<br>③ ホーム画面のアイコンから開く</p>
   </div>
 </section>
 
@@ -108,7 +109,9 @@
   <div class="lobby-actions">
     <button id="btn-start-game" class="btn btn-primary" disabled>ゲーム開始</button>
     <button id="btn-leave-room" class="btn btn-ghost">ルームを退出</button>
+    <button id="btn-fullscreen-lobby" class="btn btn-ghost fullscreen-btn hidden" type="button">⛶ 全画面で遊ぶ</button>
   </div>
+  <p class="install-hint ios-install-hint hidden">📲 iPhoneで全画面にするには<br>① Safariの共有ボタン（□に↑のアイコン）をタップ<br>②「ホーム画面に追加」を選ぶ<br>③ ホーム画面のアイコンから開く</p>
   </div>
   </div>
 </section>
@@ -122,6 +125,8 @@
   <!-- 中央: 場のカード -->
   <main id="game-center" class="game-center">
     <div class="status-badges" id="status-badges"></div>
+    <!-- 直近の特殊効果「誰が・何をしたか」（fx.js が描画） -->
+    <div class="fx-history" id="fx-history"></div>
     <div id="special-banner" class="special-banner hidden"></div>
     <div class="table-felt"><div id="field-cards" class="field-cards"></div></div>
 
@@ -165,7 +170,11 @@
   <footer class="game-bottom">
     <div class="hand-info">
       <span id="hand-info-text"></span>
-      <button id="btn-clear-sel" class="btn-clear-sel hidden">選択を解除</button>
+      <span class="hand-info-actions">
+        <button id="btn-clear-sel" class="btn-clear-sel hidden">選択を解除</button>
+        <button id="btn-fx-toggle" class="btn-hand-mini" type="button" aria-pressed="true">演出 オン</button>
+        <button id="btn-fullscreen-game" class="btn-hand-mini hidden" type="button" aria-pressed="false">⛶ 全画面</button>
+      </span>
     </div>
     <div id="my-hand" class="my-hand"></div>
     <div id="action-bar" class="action-bar">
@@ -201,12 +210,15 @@
 <div id="modal-avatar" class="modal hidden">
   <div class="modal-box avatar-modal-box">
     <h3>アイコンを設定</h3>
-    <p>写真を選んで、ドラッグとズームで表示範囲を調整してください</p>
-    <div class="avatar-presets" id="avatar-presets"></div>
+    <p>端末の写真を選んで、ドラッグとズームで表示範囲を調整してください</p>
+    <div class="avatar-pick-row">
+      <button id="btn-avatar-pick" class="btn btn-secondary" type="button">写真を選ぶ</button>
+      <input id="input-avatar-file" type="file" accept="image/*" hidden />
+    </div>
     <div class="avatar-crop-outer">
       <div class="avatar-crop-stage" id="avatar-crop-stage">
         <img class="avatar-crop-photo" id="avatar-crop-photo" alt="" draggable="false" />
-        <p class="avatar-crop-empty" id="avatar-crop-empty">上の写真から選んでください</p>
+        <p class="avatar-crop-empty" id="avatar-crop-empty">写真を選んでください</p>
       </div>
     </div>
     <label class="avatar-zoom-field" id="avatar-zoom-field">
@@ -245,7 +257,11 @@
   </div>
 </div>
 
+<!-- 特殊効果の演出レイヤー（カットイン・光・粒子）。操作の邪魔をしないよう pointer-events: none -->
+<div id="fx-layer" class="fx-layer" aria-hidden="true"><canvas id="fx-canvas" class="fx-canvas"></canvas></div>
+
 <script src="/socket.io/socket.io.js"></script>
+<script src="/fx.js"></script>
 <script src="/main.js"></script>
 </body>
 </html>

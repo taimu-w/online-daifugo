@@ -8,19 +8,15 @@ const ALL_NORMAL_RANKS = [14,15,3,4,5,6,7,8,9,10,11,12,13]; // A,2,3..K の順�
 const CLASS_LABEL = { daifugo: '大富豪', fugo: '富豪', hinmin: '貧民', daihinmin: '大貧民' };
 const CLASS_ICON = { daifugo: '👑', fugo: '🥂', hinmin: '💦', daihinmin: '💀' };
 
-// プリセットアイコン写真。実URLはここだけが持ち、サーバーには avatarId しか送らない
-// （なりすまし防止・軽量化のため。詳細は docs/SOCKET_API.md の Avatar 参照）。
-const PRESET_AVATARS = [
-  { id: 'p1', url: 'https://res.cloudinary.com/mudnpbqy/image/upload/v1787212438/LINE_ALBUM_%E3%81%AF%E3%82%8B%E3%81%8D_%E6%9F%B4__260820_1.jpg' },
-  { id: 'p2', url: 'https://res.cloudinary.com/mudnpbqy/image/upload/v1787212496/LINE_ALBUM_%E3%82%8A%E3%82%87%E3%81%86%E3%81%9F_260820_1.jpg' },
-  { id: 'p3', url: 'https://res.cloudinary.com/mudnpbqy/image/upload/v1787220849/LINE_ALBUM_%E3%81%BE%E3%81%95%E3%81%B2%E3%81%A8_260820_1.jpg' },
-  { id: 'p4', url: 'https://res.cloudinary.com/mudnpbqy/image/upload/v1787220825/LINE_ALBUM_%E3%81%9F%E3%81%84%E3%82%80_260820_1.jpg' },
-  { id: 'p5', url: 'https://res.cloudinary.com/mudnpbqy/image/upload/v1787220819/LINE_ALBUM_%E3%81%93%E3%81%86%E3%81%8D_260820_1.jpg' },
-  { id: 'p6', url: 'https://res.cloudinary.com/mudnpbqy/image/upload/v1787220809/LINE_ALBUM_%E3%82%88%E3%81%86%E3%81%99%E3%81%91_260820_1.jpg' },
-  { id: 'p7', url: 'https://res.cloudinary.com/mudnpbqy/image/upload/v1787220802/LINE_ALBUM_%E3%81%AF%E3%82%8B%E3%81%8D_%E8%97%A4__260820_1.jpg' },
-  { id: 'p8', url: 'https://res.cloudinary.com/mudnpbqy/image/upload/v1791190178/94773.jpg' },
-];
-const PRESET_AVATAR_MAP = Object.fromEntries(PRESET_AVATARS.map((a) => [a.id, a.url]));
+// アイコン写真は各プレイヤーが端末から選んでアップロードする。
+// 保存時に円形の表示範囲どおり小さな正方形（AVATAR_OUT_PX）へ切り抜いて圧縮し、
+// data URL として端末（localStorage）に保存、ルーム参加時にサーバーへ送る。
+// サーバーはメモリに置くだけなので、無料プランの再起動やスリープでも端末側から復元できる。
+const AVATAR_OUT_PX = 160;
+const AVATAR_JPEG_QUALITY = 0.82;
+const AVATAR_MAX_DATAURL_LEN = 90000; // サーバー側の上限（server/roomManager.js）と揃える
+const AVATAR_MAX_FILE_BYTES = 20 * 1024 * 1024; // 元ファイルの上限（読み込み負荷対策）
+const AVATAR_DATAURL_RE = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+=*$/;
 
 const socket = io();
 
@@ -42,8 +38,8 @@ let exchangeSelected = []; // cardId の配列（選択順、カード交換で�
 
 let resultModalOpenedFor = null; // 二重表示防止
 
-let myAvatar = loadAvatar(); // { avatarId, scale, offsetX, offsetY } | null
-let avatarEditorDraft = null; // モーダル編集中の作業用コピー
+let myAvatar = loadAvatar(); // { image: 'data:image/jpeg;base64,...' } | null
+let avatarEditorDraft = null; // モーダル編集中の作業用 { src, scale, offsetX, offsetY }
 let avatarEditorDragging = false;
 let lastFieldSignature = null;
 let justPlayed = null; // { playerId, ts } 直前に誰がカードを出したか（アニメーション用）
@@ -95,6 +91,7 @@ function renderCardEl(card, opts = {}) {
     const label = RANK_LABEL[card.rank];
     c.innerHTML = `<div class="card-corner"><span class="corner-rank">${label}</span><span class="corner-suit">${mark}</span></div><div class="card-center">${mark}</div>`;
   }
+  c.dataset.cardId = card.id; // 場へ飛んでいく演出で、手札上の位置を探すのに使う（fx.js）
   if (opts.selected) c.classList.add('selected');
   if (opts.onClick) c.addEventListener('click', opts.onClick);
   return c;
@@ -129,25 +126,37 @@ function clampAvatarOffsets(avatar) {
   return { ...avatar, offsetX: clampNum(avatar.offsetX, -max, max), offsetY: clampNum(avatar.offsetY, -max, max) };
 }
 
+// 保存・受信したアイコンを検証する。旧形式（プリセットID）や不正な値は null（イニシャル表示）にする
 function normalizeAvatar(raw) {
-  if (!raw || typeof raw !== 'object' || !PRESET_AVATAR_MAP[raw.avatarId]) return null;
-  const scale = clampNum(Number(raw.scale) || 1, 1, 3);
-  const offsetX = Number.isFinite(Number(raw.offsetX)) ? Number(raw.offsetX) : 0;
-  const offsetY = Number.isFinite(Number(raw.offsetY)) ? Number(raw.offsetY) : 0;
-  return clampAvatarOffsets({ avatarId: raw.avatarId, scale, offsetX, offsetY });
+  if (!raw || typeof raw !== 'object') return null;
+  const image = raw.image;
+  if (typeof image !== 'string' || image.length > AVATAR_MAX_DATAURL_LEN || !AVATAR_DATAURL_RE.test(image)) return null;
+  return { image };
+}
+
+function avatarImageSrc(avatar) {
+  return avatar && typeof avatar.image === 'string' && AVATAR_DATAURL_RE.test(avatar.image) ? avatar.image : null;
 }
 
 function loadAvatar() {
   try {
-    return normalizeAvatar(JSON.parse(localStorage.getItem('daifugo_avatar')));
+    const raw = JSON.parse(localStorage.getItem('daifugo_avatar'));
+    const avatar = normalizeAvatar(raw);
+    // 旧形式（プリセット写真のID）は使えなくなったので消しておく
+    if (raw && !avatar) localStorage.removeItem('daifugo_avatar');
+    return avatar;
   } catch {
     return null;
   }
 }
 
 function saveAvatarLocal(avatar) {
-  if (avatar) localStorage.setItem('daifugo_avatar', JSON.stringify(avatar));
-  else localStorage.removeItem('daifugo_avatar');
+  try {
+    if (avatar) localStorage.setItem('daifugo_avatar', JSON.stringify(avatar));
+    else localStorage.removeItem('daifugo_avatar');
+  } catch {
+    showToast('この端末にアイコンを保存できませんでした');
+  }
 }
 
 function avatarForPlayer(playerId) {
@@ -159,18 +168,16 @@ function avatarForPlayer(playerId) {
 // 円形の .avatar 要素に、写真アイコン or イニシャルのフォールバックを描画する
 function applyAvatarVisual(container, avatar, name, colorKey) {
   container.innerHTML = '';
-  if (avatar && PRESET_AVATAR_MAP[avatar.avatarId]) {
+  const src = avatarImageSrc(avatar);
+  if (src) {
     container.style.background = 'none';
     const img = document.createElement('img');
     img.className = 'avatar-photo-inner';
     img.alt = '';
     img.draggable = false;
-    img.style.setProperty('--zoom', avatar.scale || 1);
-    img.style.setProperty('--tx', `${avatar.offsetX || 0}%`);
-    img.style.setProperty('--ty', `${avatar.offsetY || 0}%`);
-    // 画像が読み込めない場合（リンク切れ等）はイニシャル表示にフォールバックする
+    // 画像が壊れている場合はイニシャル表示にフォールバックする
     img.addEventListener('error', () => applyAvatarVisual(container, null, name, colorKey), { once: true });
-    img.src = PRESET_AVATAR_MAP[avatar.avatarId];
+    img.src = src;
     container.appendChild(img);
   } else {
     container.textContent = avatarInitial(name);
@@ -237,6 +244,7 @@ $('#btn-create-room').addEventListener('click', () => {
   const name = $('#input-name').value.trim();
   const roomCode = $('#input-create-roomcode').value.trim();
   if (!name) return showToast('名前を入力してください');
+  autoEnterFullscreen();
   socket.emit('room:create', { name, roomCode, avatar: myAvatar });
 });
 
@@ -245,6 +253,7 @@ $('#btn-join-room').addEventListener('click', () => {
   const roomCode = $('#input-roomcode').value.trim().toUpperCase();
   if (!name) return showToast('名前を入力してください');
   if (!roomCode) return showToast('ルームIDを入力してください');
+  autoEnterFullscreen();
   socket.emit('room:join', { roomCode, name, avatar: myAvatar });
 });
 
@@ -258,54 +267,46 @@ $('#btn-open-avatar-lobby').addEventListener('click', () => openAvatarEditor());
 
 // ---------- アイコン設定モーダル ----------
 
-function buildAvatarPresetGrid() {
-  const grid = $('#avatar-presets');
-  grid.innerHTML = '';
-  for (const preset of PRESET_AVATARS) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'avatar-preset-btn';
-    btn.dataset.avatarId = preset.id;
-    btn.title = '';
-    const img = document.createElement('img');
-    img.src = preset.url;
-    img.alt = '';
-    img.draggable = false;
-    img.addEventListener('error', () => {
-      btn.classList.add('broken');
-      btn.title = 'この写真は現在読み込めません';
-    }, { once: true });
-    btn.appendChild(img);
-    btn.addEventListener('click', () => selectAvatarPreset(preset.id));
-    grid.appendChild(btn);
+// 端末の写真を選ぶ。読み込んだ画像は編集中だけ object URL で表示する
+let avatarEditorObjectUrl = null;
+
+function releaseAvatarObjectUrl() {
+  if (avatarEditorObjectUrl) {
+    URL.revokeObjectURL(avatarEditorObjectUrl);
+    avatarEditorObjectUrl = null;
   }
 }
-buildAvatarPresetGrid();
 
-function selectAvatarPreset(avatarId) {
-  avatarEditorDraft = { avatarId, scale: 1, offsetX: 0, offsetY: 0 };
+$('#btn-avatar-pick').addEventListener('click', () => $('#input-avatar-file').click());
+$('#input-avatar-file').addEventListener('change', (e) => {
+  const file = e.target.files && e.target.files[0];
+  e.target.value = ''; // 同じ写真を選び直しても change が届くように
+  if (!file) return;
+  if (!/^image\//.test(file.type || '')) return showToast('画像ファイルを選んでください');
+  if (file.size > AVATAR_MAX_FILE_BYTES) return showToast('写真が大きすぎます（20MBまで）');
+  releaseAvatarObjectUrl();
+  avatarEditorObjectUrl = URL.createObjectURL(file);
+  avatarEditorDraft = { src: avatarEditorObjectUrl, scale: 1, offsetX: 0, offsetY: 0 };
   updateAvatarEditorUI();
-}
+});
 
 function updateAvatarEditorUI() {
-  const hasPhoto = !!(avatarEditorDraft && avatarEditorDraft.avatarId);
-  for (const btn of $('#avatar-presets').children) {
-    btn.classList.toggle('selected', hasPhoto && btn.dataset.avatarId === avatarEditorDraft.avatarId);
-  }
+  const hasPhoto = !!(avatarEditorDraft && avatarEditorDraft.src);
   $('#avatar-crop-empty').classList.toggle('hidden', hasPhoto);
   $('#avatar-zoom-field').classList.toggle('disabled', !hasPhoto);
   $('#btn-avatar-save').disabled = !hasPhoto;
+  $('#btn-avatar-pick').textContent = hasPhoto ? '別の写真を選ぶ' : '写真を選ぶ';
 
   const photo = $('#avatar-crop-photo');
   const emptyText = $('#avatar-crop-empty');
   if (hasPhoto) {
-    emptyText.textContent = '上の写真から選んでください';
     photo.onerror = () => {
       photo.removeAttribute('src');
       emptyText.textContent = 'この写真を読み込めませんでした';
       emptyText.classList.remove('hidden');
+      $('#btn-avatar-save').disabled = true;
     };
-    photo.src = PRESET_AVATAR_MAP[avatarEditorDraft.avatarId];
+    if (photo.getAttribute('src') !== avatarEditorDraft.src) photo.src = avatarEditorDraft.src;
     photo.style.setProperty('--zoom', avatarEditorDraft.scale);
     photo.style.setProperty('--tx', `${avatarEditorDraft.offsetX}%`);
     photo.style.setProperty('--ty', `${avatarEditorDraft.offsetY}%`);
@@ -313,12 +314,38 @@ function updateAvatarEditorUI() {
   } else {
     photo.onerror = null;
     photo.removeAttribute('src');
-    emptyText.textContent = '上の写真から選んでください';
+    emptyText.textContent = '写真を選んでください';
   }
 }
 
+// 編集画面の見た目（object-fit: cover + scale + translate）と同じ範囲を正方形に切り抜いて圧縮する
+function renderAvatarCrop(img, draft) {
+  const iw = img.naturalWidth;
+  const ih = img.naturalHeight;
+  if (!iw || !ih) return null;
+  const base = Math.min(iw, ih);
+  const side = base / draft.scale;
+  const cx = iw / 2 - (draft.offsetX / 100) * base;
+  const cy = ih / 2 - (draft.offsetY / 100) * base;
+  const sx = clampNum(cx - side / 2, 0, iw - side);
+  const sy = clampNum(cy - side / 2, 0, ih - side);
+  const canvas = document.createElement('canvas');
+  canvas.width = AVATAR_OUT_PX;
+  canvas.height = AVATAR_OUT_PX;
+  const ctx = canvas.getContext && canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, sx, sy, side, side, 0, 0, AVATAR_OUT_PX, AVATAR_OUT_PX);
+  for (const q of [AVATAR_JPEG_QUALITY, 0.7, 0.55]) {
+    const url = canvas.toDataURL('image/jpeg', q);
+    if (url.length <= AVATAR_MAX_DATAURL_LEN && AVATAR_DATAURL_RE.test(url)) return url;
+  }
+  return null;
+}
+
 function openAvatarEditor() {
-  avatarEditorDraft = myAvatar ? { ...myAvatar } : null;
+  const src = avatarImageSrc(myAvatar);
+  avatarEditorDraft = src ? { src, scale: 1, offsetX: 0, offsetY: 0 } : null;
   updateAvatarEditorUI();
   $('#modal-avatar').classList.remove('hidden');
 }
@@ -326,6 +353,7 @@ function openAvatarEditor() {
 function closeAvatarEditor() {
   $('#modal-avatar').classList.add('hidden');
   avatarEditorDraft = null;
+  releaseAvatarObjectUrl();
 }
 
 function refreshAllAvatarVisuals() {
@@ -335,7 +363,7 @@ function refreshAllAvatarVisuals() {
 }
 
 $('#avatar-zoom').addEventListener('input', () => {
-  if (!avatarEditorDraft || !avatarEditorDraft.avatarId) return;
+  if (!avatarEditorDraft || !avatarEditorDraft.src) return;
   avatarEditorDraft.scale = clampNum(Number($('#avatar-zoom').value) / 100, 1, 3);
   avatarEditorDraft = clampAvatarOffsets(avatarEditorDraft);
   updateAvatarEditorUI();
@@ -345,7 +373,7 @@ const avatarStage = $('#avatar-crop-stage');
 let avatarDragStart = null; // { x, y, offsetX, offsetY }
 
 avatarStage.addEventListener('pointerdown', (e) => {
-  if (!avatarEditorDraft || !avatarEditorDraft.avatarId) return;
+  if (!avatarEditorDraft || !avatarEditorDraft.src) return;
   avatarEditorDragging = true;
   avatarStage.classList.add('dragging');
   avatarStage.setPointerCapture(e.pointerId);
@@ -371,8 +399,11 @@ avatarStage.addEventListener('pointerup', stopAvatarDrag);
 avatarStage.addEventListener('pointercancel', stopAvatarDrag);
 
 $('#btn-avatar-save').addEventListener('click', () => {
-  if (!avatarEditorDraft || !avatarEditorDraft.avatarId) return;
-  myAvatar = normalizeAvatar(avatarEditorDraft);
+  if (!avatarEditorDraft || !avatarEditorDraft.src) return;
+  const image = renderAvatarCrop($('#avatar-crop-photo'), avatarEditorDraft);
+  const next = image ? normalizeAvatar({ image }) : null;
+  if (!next) return showToast('この写真はアイコンにできませんでした。別の写真を選んでください');
+  myAvatar = next;
   saveAvatarLocal(myAvatar);
   sendAvatarToServer();
   refreshAllAvatarVisuals();
@@ -434,7 +465,10 @@ $('#toggle-miyako-ochi').addEventListener('change', (e) => {
   socket.emit('room:options', { miyakoOchi: e.target.checked });
 });
 
-$('#btn-start-game').addEventListener('click', () => socket.emit('room:start'));
+$('#btn-start-game').addEventListener('click', () => {
+  autoEnterFullscreen();
+  socket.emit('room:start');
+});
 $('#btn-leave-room').addEventListener('click', () => {
   socket.emit('room:leave');
   clearSession();
@@ -458,7 +492,7 @@ const CENTER_AVATAR_POP_MS = 1000;
 // カードを出した瞬間、写真アイコンを設定している人だけ画面中央に一瞬アイコンをポップアップさせる
 function showCenterAvatarPop(playerId, state) {
   const avatar = avatarForPlayer(playerId);
-  if (!avatar || !PRESET_AVATAR_MAP[avatar.avatarId]) return;
+  if (!avatarImageSrc(avatar)) return;
   const p = state.players.find((x) => x.id === playerId);
   const layer = $('#center-avatar-pop');
   const item = el('div', 'center-avatar-pop-item');
@@ -470,19 +504,23 @@ function showCenterAvatarPop(playerId, state) {
 }
 
 function renderGame(state) {
+  // 新しく起きた特殊効果（革命・8切りなど）。演出と「誰が何をしたか」の表示に使う（fx.js）
+  const freshEffects = fxIngest(state);
   const fieldSig = state.field.ownerId
     ? `${state.field.ownerId}:${state.field.cards.map((c) => c.id).join(',')}`
     : null;
   if (fieldSig && fieldSig !== lastFieldSignature) {
     justPlayed = { playerId: state.field.ownerId, ts: Date.now() };
-    showCenterAvatarPop(state.field.ownerId, state);
+    // 大きなカットインが出るときは、そちらに出した人のアイコンが出るので中央のアイコン表示は重ねない
+    if (!fxHasBigCutIn(freshEffects, state.field.ownerId)) showCenterAvatarPop(state.field.ownerId, state);
   }
   lastFieldSignature = fieldSig;
 
   renderTop(state);
   renderBadges(state);
+  fxRenderHistory();
   renderSpecialBanner(state);
-  renderField(state);
+  renderField(state, freshEffects);
   renderTimer(state);
   renderLog(state);
   renderHand(state);
@@ -492,6 +530,7 @@ function renderGame(state) {
     pendingStairsPlay = null;
   }
   renderStairsJokerModal();
+  fxPlayNext();
 }
 
 // ---------- 階段ジョーカー役割選択 モーダル ----------
@@ -518,6 +557,7 @@ function renderStairsJokerModal() {
       .join(' ');
     const chip = el('div', 'chip', `${SUIT_MARK[suit]} ${label}`);
     chip.addEventListener('click', () => {
+      fxRememberPlayRects(cardIds);
       socket.emit('game:play', { cardIds, stairsChoice: { extendDown: opt.extendDown } });
       pendingStairsPlay = null;
       renderStairsJokerModal();
@@ -570,6 +610,7 @@ function renderTop(state) {
     const name = el('div', 'pname', p.name + (p.id === myPlayerId ? '（あなた）' : '') + (p.autoMode ? ' 🤖' : '') + (!p.connected ? ' 📶' : ''));
     const count = el('div', 'pcount', p.status === 'active' ? `${p.handCount}枚` : (p.status === 'finished' ? '上がり' : p.status === 'foul' ? '反則負け' : '離脱'));
     chip.append(avatarWrap, name, count);
+    fxDecorateChip(chip, p.id); // 直前に特殊効果を出した人に、効果名のタグと光る枠を付ける
     top.appendChild(chip);
   }
 }
@@ -625,12 +666,15 @@ function renderSpecialBanner(state) {
   banner.classList.remove('hidden');
 }
 
-function renderField(state) {
+function renderField(state, freshEffects) {
+  // 場のカードが変わったときだけ描き直す（毎回作り直すと、出たときのアニメーションが状態更新のたびに繰り返されるため）
+  if (!fxFieldChanged(state)) return;
   const wrap = $('#field-cards');
   wrap.innerHTML = '';
   for (const c of state.field.cards) {
     wrap.appendChild(renderCardEl(c, { fieldCard: true }));
   }
+  fxAnimateFieldCards(wrap, state, freshEffects);
 }
 
 function renderTimer(state) {
@@ -664,26 +708,28 @@ let lastLogLen = -1;
 const LOG_POPUP_LIFETIME_MS = 2800;
 const LOG_POPUP_MAX_STACK = 4;
 
+// ログの種類と、ポップアップの先頭に出す短いラベル（絵文字は使わない）
 const LOG_CATEGORIES = [
-  { test: /上がりました|ゲーム開始|ゲーム終了/, cat: 'win', icon: '🏆' },
-  { test: /革命/, cat: 'revolution', icon: '⚡' },
-  { test: /反則負け|離脱/, cat: 'danger', icon: '💥' },
-  { test: /8切り/, cat: 'special', icon: '✂️' },
-  { test: /Jバック/, cat: 'special', icon: '🔄' },
-  { test: /縛り/, cat: 'special', icon: '🔒' },
-  { test: /Qボンバー/, cat: 'special', icon: '💣' },
-  { test: /7わたし|渡しました/, cat: 'special', icon: '🎁' },
-  { test: /10捨て|廃棄/, cat: 'special', icon: '🗑️' },
-  { test: /♠3返し/, cat: 'special', icon: '↩️' },
-  { test: /カード交換|献上|返却/, cat: 'special', icon: '🔁' },
-  { test: /場が流れました/, cat: 'clear', icon: '🌊' },
-  { test: /時間切れ/, cat: 'timeout', icon: '⏰' },
-  { test: /パスしました/, cat: 'pass', icon: '💨' },
+  { test: /上がりました/, cat: 'win', tag: '上がり' },
+  { test: /ゲーム開始|ゲーム終了/, cat: 'win', tag: '進行' },
+  { test: /革命/, cat: 'revolution', tag: '革命' },
+  { test: /反則負け|離脱/, cat: 'danger', tag: '脱落' },
+  { test: /8切り/, cat: 'special', tag: '8切り' },
+  { test: /Jバック/, cat: 'special', tag: 'Jバック' },
+  { test: /縛り/, cat: 'special', tag: '縛り' },
+  { test: /Qボンバー|指定数字/, cat: 'special', tag: 'Qボンバー' },
+  { test: /7わたし|渡しました/, cat: 'special', tag: '7わたし' },
+  { test: /10捨て|廃棄/, cat: 'special', tag: '捨て' },
+  { test: /♠3返し/, cat: 'special', tag: 'スペ3' },
+  { test: /カード交換|献上|返却/, cat: 'special', tag: '交換' },
+  { test: /場が流れました/, cat: 'clear', tag: '流れ' },
+  { test: /時間切れ/, cat: 'timeout', tag: '時間切れ' },
+  { test: /パスしました/, cat: 'pass', tag: 'パス' },
 ];
 
 function classifyLog(message) {
   for (const c of LOG_CATEGORIES) if (c.test.test(message)) return c;
-  return { cat: 'default', icon: '▶' };
+  return { cat: 'default', tag: '' };
 }
 
 function renderLog(state) {
@@ -702,9 +748,10 @@ function showLogPopup(message) {
   const popup = $('#log-popup');
   while (popup.children.length >= LOG_POPUP_MAX_STACK) popup.firstElementChild.remove();
 
-  const { cat, icon } = classifyLog(message);
+  const { cat, tag } = classifyLog(message);
   const item = el('div', `log-popup-item cat-${cat}`);
-  item.append(el('span', 'log-icon', icon), el('span', 'log-text', message));
+  if (tag) item.appendChild(el('span', 'log-tag', tag));
+  item.appendChild(el('span', 'log-text', message));
   popup.appendChild(item);
   setTimeout(() => item.remove(), LOG_POPUP_LIFETIME_MS);
 }
@@ -902,6 +949,7 @@ $('#btn-clear-sel').addEventListener('click', () => {
 $('#btn-play').addEventListener('click', () => {
   if (selectedCardIds.size === 0) return;
   vibrate(20);
+  fxRememberPlayRects(Array.from(selectedCardIds));
   socket.emit('game:play', { cardIds: Array.from(selectedCardIds) });
   selectedCardIds.clear();
 });
@@ -1146,6 +1194,7 @@ function renderResult(state) {
   if (!state.ended) {
     modal.classList.add('hidden');
     resultModalOpenedFor = null;
+    fxDecorateResult(state, $('#result-list'));
     return;
   }
   modal.classList.remove('hidden');
@@ -1155,6 +1204,7 @@ function renderResult(state) {
     const li = el('li', r.id === myPlayerId ? 'me' : '', `${r.rank}位　${r.name}${r.status !== 'finished' ? '（' + (r.status === 'foul' ? '反則負け' : '離脱') + '）' : ''}`);
     list.appendChild(li);
   }
+  fxDecorateResult(state, list); // 初めて表示したときだけ、下の順位から順に発表して紙吹雪を降らせる
 
   const revealWrap = $('#loser-reveal');
   if (state.loserReveal && state.loserReveal.cards.length > 0) {
@@ -1173,7 +1223,10 @@ function renderResult(state) {
   $('#btn-restart').classList.toggle('hidden', !isOwner);
 }
 
-$('#btn-restart').addEventListener('click', () => socket.emit('room:start'));
+$('#btn-restart').addEventListener('click', () => {
+  autoEnterFullscreen();
+  socket.emit('room:start');
+});
 $('#btn-back-lobby').addEventListener('click', () => {
   $('#modal-result').classList.add('hidden');
   showScreen('lobby');
@@ -1197,7 +1250,10 @@ if ('serviceWorker' in navigator) {
 }
 
 function isStandaloneApp() {
-  return window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+  // ホーム画面から開いたアプリ（manifestの display: fullscreen / standalone）。
+  // ブラウザでFullscreen APIを使っている間も (display-mode: fullscreen) に一致するため、その場合は除く。
+  const installedFullscreen = window.matchMedia('(display-mode: fullscreen)').matches && !isFullscreenNow();
+  return installedFullscreen || window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
 }
 
 function isIOSDevice() {
@@ -1229,6 +1285,93 @@ $('#btn-install').addEventListener('click', async () => {
 });
 
 // iOS: インストールAPIが無いので、Safariで開いているときだけ手順を案内する
-if (isIOSDevice() && !isStandaloneApp()) {
-  $('#ios-install-hint').classList.remove('hidden');
+// （iPhoneのSafariはページの全画面表示に対応していないため、ホーム画面に追加するのが全画面で遊ぶ唯一の方法）
+if (isIOSDevice() && !isStandaloneApp() && !fullscreenSupported()) {
+  document.querySelectorAll('.ios-install-hint').forEach((e) => e.classList.remove('hidden'));
 }
+
+// ---------- 全画面表示 ----------
+// Android（Chrome等）・タブレット・PCなど Fullscreen API が使えるブラウザでは、ボタンで全画面に切り替えられる。
+// スマホ・タブレットでは「ルームを作成／参加」「ゲーム開始」を押したタイミングで自動的に全画面にする
+// （ブラウザの制限で、全画面化はユーザーのタップ操作の中でしか呼べないため）。
+// 自分で「全画面を解除」した人には、次から自動で全画面にしない。
+const FULLSCREEN_PREF_KEY = 'daifugo_fullscreen';
+
+function fullscreenSupported() {
+  const d = document.documentElement;
+  return !!(document.fullscreenEnabled || document.webkitFullscreenEnabled) && !!(d.requestFullscreen || d.webkitRequestFullscreen);
+}
+
+function isFullscreenNow() {
+  return !!(document.fullscreenElement || document.webkitFullscreenElement);
+}
+
+function isTouchDevice() {
+  return window.matchMedia('(pointer: coarse)').matches;
+}
+
+function enterFullscreen() {
+  if (!fullscreenSupported() || isFullscreenNow()) return;
+  const d = document.documentElement;
+  try {
+    const result = d.requestFullscreen ? d.requestFullscreen({ navigationUI: 'hide' }) : d.webkitRequestFullscreen();
+    if (result && typeof result.catch === 'function') result.catch(() => { /* 拒否された場合は通常表示のまま */ });
+  } catch { /* noop */ }
+}
+
+function exitFullscreen() {
+  try {
+    const result = document.exitFullscreen ? document.exitFullscreen() : document.webkitExitFullscreen && document.webkitExitFullscreen();
+    if (result && typeof result.catch === 'function') result.catch(() => { /* noop */ });
+  } catch { /* noop */ }
+}
+
+function autoEnterFullscreen() {
+  if (!isTouchDevice() || isStandaloneApp()) return;
+  if (localStorage.getItem(FULLSCREEN_PREF_KEY) === 'off') return;
+  enterFullscreen();
+}
+
+function toggleFullscreenByUser() {
+  if (isFullscreenNow()) {
+    localStorage.setItem(FULLSCREEN_PREF_KEY, 'off');
+    exitFullscreen();
+  } else {
+    localStorage.removeItem(FULLSCREEN_PREF_KEY);
+    enterFullscreen();
+  }
+}
+
+function updateFullscreenButtons() {
+  const show = fullscreenSupported() && !isStandaloneApp();
+  const on = isFullscreenNow();
+  for (const id of ['#btn-fullscreen-home', '#btn-fullscreen-lobby']) {
+    const b = $(id);
+    b.classList.toggle('hidden', !show);
+    b.textContent = on ? '全画面を解除' : '⛶ 全画面で遊ぶ';
+  }
+  const g = $('#btn-fullscreen-game');
+  g.classList.toggle('hidden', !show);
+  g.textContent = on ? '全画面を解除' : '⛶ 全画面';
+  g.setAttribute('aria-pressed', on ? 'true' : 'false');
+}
+
+// 演出のオン/オフ（端末ごとの設定。オフでも「誰が何をしたか」のタグと履歴は表示する）
+function updateFxToggle() {
+  const on = fxEnabled();
+  const b = $('#btn-fx-toggle');
+  b.textContent = on ? '演出 オン' : '演出 オフ';
+  b.setAttribute('aria-pressed', on ? 'true' : 'false');
+}
+$('#btn-fx-toggle').addEventListener('click', () => {
+  fxSetEnabled(!fxEnabled());
+  updateFxToggle();
+});
+updateFxToggle();
+
+for (const id of ['#btn-fullscreen-home', '#btn-fullscreen-lobby', '#btn-fullscreen-game']) {
+  $(id).addEventListener('click', toggleFullscreenByUser);
+}
+document.addEventListener('fullscreenchange', updateFullscreenButtons);
+document.addEventListener('webkitfullscreenchange', updateFullscreenButtons);
+updateFullscreenButtons();

@@ -72,11 +72,12 @@
 ### Avatar
 
 ```ts
-{ avatarId: 'p1'|'p2'|'p3'|'p4'|'p5', scale: number, offsetX: number, offsetY: number }
+{ image: string }  // 'data:image/jpeg;base64,...'（jpeg / png / webp）
 ```
 
-- プリセット写真5枚のうちどれを使うか（`avatarId`）と、パン・ズームの調整値。実際の画像URLはサーバーに渡らず、`public/main.js` の `PRESET_AVATARS` 定数がクライアント側だけで持つ（サーバーは `avatarId` が既知の5値かどうかしか見ない）。
-- `scale` は1〜3、`offsetX` / `offsetY` は円形バッジ内でのパン位置（%、クライアント側でクランプ計算に使う値）。サーバーは範囲外の値やレコード形状が不正な場合、防御的に丸めるか `null` に正規化する。
+- 各プレイヤーが端末の写真を選び、アイコン設定画面のドラッグ・ズームで決めた円形の範囲を、クライアント側で160px四方に切り抜いてJPEG圧縮した data URL。コードやサーバーに写真のURLは持たない。
+- クライアントは `localStorage`（`daifugo_avatar`）に保存し、`room:create` / `room:join` / `player:avatar` のたびに送る。サーバーはルームのメモリに置くだけでディスクには書かない（Renderの無料プランで再起動・スリープしても、次の参加時に端末から再送される）。
+- サーバー（`server/roomManager.js` の `normalizeAvatar`）は、`data:image/(jpeg|png|webp);base64,` で始まること、base64以外の文字を含まないこと、長さが90,000文字以内であることだけを確かめ、それ以外は `null` に正規化する。旧形式（`avatarId` によるプリセット写真）も `null` になる。
 - `avatar` が `null` のプレイヤーは、`public/main.js` 側で名前の頭文字による従来のイニシャルバッジにフォールバックする（ゲームロジックとは無関係の表示専用データなので `Game.js`/`game:state` は関知しない。同一プレイヤーの `avatar` は `game:state` ではなく `room:state`（`players[].avatar`）経由で全員に伝わり、`public/main.js` がプレイヤーIDをキーに `game:state` の描画へマージする）。
 
 ### PublicGameState（`game:state`、`Game.getPublicState(viewerId)`）
@@ -98,11 +99,33 @@
   pendingAction: PendingAction | null,
   myHand: Card[],                 // 自分の手札のみ。他人の手札は handCount しか見えない
   log: { message: string, at: number }[],  // 直近30件。7わたし・カード交換のログは当事者以外には「◯枚」表記に差し替えられる（件数は全員同じ）
+  effects: Effect[],              // 直近10件の特殊効果イベント（演出と「誰が何をしたか」の表示用）
   ended: boolean,
   finalRanking: { id, name, rank, status }[] | null,  // ended時のみ
   loserReveal: { playerId, name, cards: Card[] } | null,  // ended時、最下位が残していた手札（全員に公開）。手札0枚で終局した場合はnull
 }
 ```
+
+### Effect
+
+```ts
+{
+  seq: number,        // ゲーム内で単調増加する通し番号。クライアントは前回見た seq より大きいものだけ演出する
+  type: 'revolution'|'revolutionReturn'|'eightCut'|'jback'|'shibari'|'qbomber'
+      | 'sevenGive'|'tenDiscard'|'spade3'|'agari'|'foul',
+  playerId: string,   // 効果を起こしたプレイヤー
+  at: number,         // Date.now()
+  // type ごとの補足（あるものだけ）
+  stairs?: boolean,   // revolution / revolutionReturn: 階段での革命か
+  active?: boolean,   // jback: Jバックが始まったか（false は終了）
+  suits?: string[],   // shibari: 縛られたスート
+  count?: number,     // qbomber: 指定した数字の数 / sevenGive・tenDiscard: 枚数
+  rank?: number,      // agari / foul: 順位
+}
+```
+
+- 表示専用のデータで、ルール判定には使わない。`Game#_pushEffect` が各効果の確定時に積み、最大30件を保持して `getPublicState` で直近10件を返す。
+- クライアント（`public/fx.js`）は読み込み直後の最初の状態では演出を再生せず seq だけ覚える（リロード時に過去の演出がまとめて流れないようにするため）。新しいゲームで seq が小さくなったらリセットする。
 
 ### PendingAction
 

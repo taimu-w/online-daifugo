@@ -74,6 +74,9 @@ class Game extends EventEmitter {
     this.turnTimer = null;
     this.actionTimer = null;
     this.log = [];
+    // 演出用イベント（誰がどの特殊効果を出したか）。クライアントは seq を見て新しいものだけ演出する。
+    this.effects = [];
+    this.effectSeq = 0;
     this.ended = false;
     this.loserReveal = null; // 最下位が残していた手札（ゲーム終了時のみ設定）
 
@@ -120,6 +123,15 @@ class Game extends EventEmitter {
   _pushLog(message, { visibleTo = null, publicMessage = null } = {}) {
     this.log.push({ message, at: Date.now(), visibleTo, publicMessage });
     if (this.log.length > 200) this.log.shift();
+  }
+
+  // 演出用イベントを積む。type は 'revolution' | 'revolutionReturn' | 'eightCut' | 'jback' | 'spade3' |
+  // 'shibari' | 'qbomber' | 'sevenGive' | 'tenDiscard' | 'agari' | 'foul'（詳細は docs/SOCKET_API.md）。
+  // 判定には一切使わない表示専用の情報なので、手札の中身など他人に見せてはいけない情報は入れないこと。
+  _pushEffect(type, playerId, detail = {}) {
+    this.effectSeq += 1;
+    this.effects.push({ seq: this.effectSeq, type, playerId, at: Date.now(), ...detail });
+    if (this.effects.length > 30) this.effects.shift();
   }
 
   _logForViewer(entry, viewerId) {
@@ -201,6 +213,7 @@ class Game extends EventEmitter {
       pendingAction: this.pendingAction,
       myHand: viewerId ? sortHand(this.getPlayer(viewerId)?.hand || []) : [],
       log: this.log.slice(-30).map((e) => this._logForViewer(e, viewerId)),
+      effects: this.effects.slice(-10),
       ended: this.ended,
       finalRanking: this.ended ? this._rankingSummary() : null,
       loserReveal: this.ended ? this.loserReveal : null,
@@ -276,6 +289,7 @@ class Game extends EventEmitter {
 
     if (isSpade3Return) {
       this._pushLog(`${player.name} が ♠3返し！ 場を流します。`);
+      this._pushEffect('spade3', playerId);
       this._flowField();
       this.currentPlayerId = playerId;
       this.finalContext = { playerId, playedCards: cards, nextTurnId: playerId, fieldFlowedByEight: true, spade3Return: true };
@@ -297,6 +311,7 @@ class Game extends EventEmitter {
     if ((hand.kind === 'multi' && hand.length >= 4 && !hand.jokerPair) || (hand.kind === 'stairs' && hand.length >= 4)) {
       this.revolution = !this.revolution;
       this._pushLog(`${this.revolution ? '革命発生！強さが逆転しました。' : '革命返し！強さが元に戻りました。'}`);
+      this._pushEffect(this.revolution ? 'revolution' : 'revolutionReturn', playerId, { stairs: hand.kind === 'stairs' });
     }
 
     // ジョーカーは任意の数字として扱われるため、7/8/10/J/Qと同じ組（single/multi）で
@@ -320,6 +335,7 @@ class Game extends EventEmitter {
     // 8切り判定
     if (hasRank(8)) {
       this._pushLog(`${player.name} が8切り！ 場を流します。`);
+      this._pushEffect('eightCut', playerId);
       this._flowField();
       nextTurnId = playerId;
       fieldFlowedByEight = true;
@@ -329,6 +345,7 @@ class Game extends EventEmitter {
     if (hasRank(11)) {
       this.jbackActive = !this.jbackActive;
       this._pushLog(`Jバック発動。強さが${this.jbackActive ? '反転' : '元に戻りました'}。`);
+      this._pushEffect('jback', playerId, { active: this.jbackActive });
     }
 
     this.pendingQueue = [];
@@ -357,6 +374,7 @@ class Game extends EventEmitter {
         if (overlap.size > 0) {
           this.chain.mandatorySuits = overlap;
           this._pushLog(`マーク縛り発生（${Array.from(overlap).join('')}）`);
+          this._pushEffect('shibari', this.field.ownerId, { suits: Array.from(overlap) });
         }
       } else {
         this.chain.mandatorySuits = overlap.size > 0 ? overlap : this.chain.mandatorySuits;
@@ -478,6 +496,7 @@ class Game extends EventEmitter {
       };
       timeoutMs = QBOMBER_TIMEOUT_MS;
       this._pushLog(`${this.getPlayer(this.finalContext.playerId).name} がQボンバー！ 数字を${next.count}個選択中...`);
+      this._pushEffect('qbomber', this.finalContext.playerId, { count: next.count });
     } else if (next.type === 'sevenGive') {
       const giver = this.getPlayer(this.finalContext.playerId);
       const maxGive = Math.min(next.count, giver.hand.length);
@@ -489,6 +508,7 @@ class Game extends EventEmitter {
       };
       timeoutMs = SEVEN_TIMEOUT_MS;
       this._pushLog(`${giver.name} が7わたし！ ${maxGive}枚を配布先選択中...`);
+      if (maxGive > 0) this._pushEffect('sevenGive', giver.id, { count: maxGive });
       if (maxGive === 0) {
         this.pendingAction = null;
         this._advancePendingQueue();
@@ -505,6 +525,7 @@ class Game extends EventEmitter {
       };
       timeoutMs = TEN_DISCARD_TIMEOUT_MS;
       this._pushLog(`${discarder.name} が10捨て！ ${maxDiscard}枚を手札から選択中...`);
+      if (maxDiscard > 0) this._pushEffect('tenDiscard', discarder.id, { count: maxDiscard });
       if (maxDiscard === 0) {
         this.pendingAction = null;
         this._advancePendingQueue();
@@ -682,6 +703,7 @@ class Game extends EventEmitter {
       p.status = 'finished';
       p.rank = rank;
       this._pushLog(`${p.name} が上がりました！（${rank}位）`);
+      this._pushEffect('agari', p.id, { rank });
     }
     this.nextTopRank += zeroed.length;
     this._checkGameEnd();
@@ -695,6 +717,7 @@ class Game extends EventEmitter {
       p.rank = this.nextTopRank;
       this.nextTopRank += 1;
       this._pushLog(`${p.name} が上がりました！（${p.rank}位）`);
+      this._pushEffect('agari', p.id, { rank: p.rank });
     }
     this._checkGameEnd();
   }
@@ -707,6 +730,7 @@ class Game extends EventEmitter {
     p.rank = this.nextBottomRank;
     this.nextBottomRank -= 1;
     this._pushLog(`${p.name} が${reason === 'foul' ? '反則負け' : '離脱'}しました（${p.rank}位）`);
+    if (reason === 'foul') this._pushEffect('foul', p.id, { rank: p.rank });
     if (this.field.ownerId === playerId) {
       // 場の所有者が抜けた場合、場は流れた扱いにする
       this._flowField();

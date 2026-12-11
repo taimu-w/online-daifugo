@@ -10,28 +10,18 @@ const DISCONNECT_GRACE_MS = 60 * 1000;
 const ROOM_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // 紛らわしい文字を除外
 const CUSTOM_ROOM_CODE_MAX_LENGTH = 20;
 
-// アイコン（プリセット写真）まわり。実URLはクライアント側の定数が持ち、
-// サーバーはID・パン・ズームの数値だけを中継する（なりすまし・不正な値の混入だけ弾く）。
-const AVATAR_IDS = new Set(['p1', 'p2', 'p3', 'p4', 'p5']);
-const AVATAR_SCALE_MIN = 1;
-const AVATAR_SCALE_MAX = 3;
-const AVATAR_OFFSET_LIMIT = 60; // クライアント側のクランプ計算に多少の余裕を持たせた上限
-
-function clampNumber(value, min, max, fallback) {
-  const n = Number(value);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.min(max, Math.max(min, n));
-}
+// アイコンまわり。各プレイヤーが端末で切り抜いた小さな画像（data URL）をそのまま中継する。
+// サーバーはメモリに置くだけでディスクには保存しない（Render無料プランの再起動でも端末側から再送される）。
+// 形式と大きさだけ検証し、それ以外は null（イニシャル表示）にする。
+const AVATAR_MAX_DATAURL_LEN = 90000; // 160px角JPEGなら通常 10〜20KB 程度
+const AVATAR_DATAURL_RE = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+=*$/;
 
 function normalizeAvatar(raw) {
   if (!raw || typeof raw !== 'object') return null;
-  if (!AVATAR_IDS.has(raw.avatarId)) return null;
-  return {
-    avatarId: raw.avatarId,
-    scale: clampNumber(raw.scale, AVATAR_SCALE_MIN, AVATAR_SCALE_MAX, 1),
-    offsetX: clampNumber(raw.offsetX, -AVATAR_OFFSET_LIMIT, AVATAR_OFFSET_LIMIT, 0),
-    offsetY: clampNumber(raw.offsetY, -AVATAR_OFFSET_LIMIT, AVATAR_OFFSET_LIMIT, 0),
-  };
+  const image = raw.image;
+  if (typeof image !== 'string' || image.length > AVATAR_MAX_DATAURL_LEN) return null;
+  if (!AVATAR_DATAURL_RE.test(image)) return null;
+  return { image };
 }
 
 function genId() {
