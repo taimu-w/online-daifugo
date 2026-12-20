@@ -9,6 +9,12 @@ const QBOMBER_TIMEOUT_MS = 60 * 1000;
 const SEVEN_TIMEOUT_MS = 60 * 1000;
 const TEN_DISCARD_TIMEOUT_MS = 60 * 1000;
 const CLASS_EXCHANGE_TIMEOUT_MS = 60 * 1000;
+// コンピューター（と切断後の自動プレイ）が手を打つまでの間。人が場の動きを目で追える長さにする。
+const BOT_PLAY_DELAY_MS = 1100;
+const BOT_ACTION_DELAY_MS = 900;
+// 革命や8切りなどのカットインが出た直後は、演出を見られるよう少し長めに待つ
+const BOT_AFTER_EFFECT_EXTRA_MS = 1000;
+const BOT_SLOW_EFFECTS = new Set(['revolution', 'revolutionReturn', 'eightCut', 'jback', 'qbomber', 'bomb', 'spade3', 'shibari', 'sevenGive', 'give', 'tenDiscard', 'discard', 'agari', 'foul']);
 
 const ALL_NORMAL_RANKS = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
@@ -37,8 +43,13 @@ class Game extends EventEmitter {
     // options.exchangePlan: 階級制のカード交換プラン（server/game/classRules.js#buildExchangePlan の戻り値）。nullなら交換なし。
     // options.enteredClasses: Map<playerId, class> このゲームに入る時点の階級（都落ち判定用に外部へ公開する）。
     // options.firstPlayerId: 階級制で先手を上書きする場合のプレイヤーID（通常は前回の大貧民）。
+    // options.botDelayMs: コンピューターが手を打つまでの間（ミリ秒）。null でコンピューターを自動で動かさない（対戦シミュレーション用）。
+    // players[].isBot: true ならコンピューターの席（server/game/bot.js が手を選ぶ）。
     super();
-    const { exchangePlan = null, enteredClasses = null, firstPlayerId = null } = options;
+    const { exchangePlan = null, enteredClasses = null, firstPlayerId = null, botDelayMs = BOT_PLAY_DELAY_MS } = options;
+    this.sim = false; // clone() で作る先読み用のコピーだけ true（タイマー・ログ・演出を省く）
+    this.botDelayMs = botDelayMs;
+    this.botTimer = null;
     this.players = players.map((p, i) => ({
       id: p.id,
       name: p.name,
@@ -48,6 +59,7 @@ class Game extends EventEmitter {
       seatIndex: i,
       connected: true,
       autoMode: false,
+      isBot: !!p.isBot,
       playerClass: enteredClasses ? enteredClasses.get(p.id) || null : null,
     }));
     this.seatOrder = this.players.map((p) => p.id);
@@ -79,6 +91,12 @@ class Game extends EventEmitter {
     this.effectSeq = 0;
     this.ended = false;
     this.loserReveal = null; // 最下位が残していた手札（ゲーム終了時のみ設定）
+
+    // コンピューターの読み用：全員に見えた形で場から消えたカードID（出したカード・Qボンバーや10捨てで捨てたカード）
+    this.goneCardIds = new Set();
+    // コンピューターの読み用：7わたし・カード交換で「誰が何を持っているか」を知っている人ごとの記録
+    // viewerId -> Map(cardId -> holderId)
+    this.knownHoldings = new Map();
 
     this._deal();
 
@@ -121,6 +139,7 @@ class Game extends EventEmitter {
   // visibleTo を指定したログは、そのプレイヤーにだけ message を見せ、それ以外には publicMessage を見せる
   // （7わたし・カード交換で「何のカードが渡ったか」を当事者以外に伏せるため）
   _pushLog(message, { visibleTo = null, publicMessage = null } = {}) {
+    if (this.sim) return;
     this.log.push({ message, at: Date.now(), visibleTo, publicMessage });
     if (this.log.length > 200) this.log.shift();
   }
@@ -129,6 +148,7 @@ class Game extends EventEmitter {
   // 判定には一切使わない表示専用の情報。カードの中身など一部の人にしか見せない情報は
   // visibleTo（見せる相手のID配列）と publicDetail（それ以外の人に見せる中身）で出し分ける。
   _pushEffect(type, playerId, detail = {}, { visibleTo = null, publicDetail = null } = {}) {
+    if (this.sim) return;
     this.effectSeq += 1;
     this.effects.push({ seq: this.effectSeq, type, playerId, at: Date.now(), detail, visibleTo, publicDetail });
     if (this.effects.length > 60) this.effects.shift();
@@ -172,9 +192,134 @@ class Game extends EventEmitter {
 
   _startTurnTimer() {
     this._clearTurnTimer();
-    if (this.ended) return;
+    if (this.ended || this.sim) return;
     this.turnDeadline = Date.now() + TURN_TIMEOUT_MS;
     this.turnTimer = setTimeout(() => this._handleTurnTimeout(), TURN_TIMEOUT_MS);
+    this._scheduleBot();
+  }
+
+  // 特殊効果（Qボンバー・7わたし・10捨て・カード交換）の選択待ちタイマー
+  _armActionTimer(ms) {
+    this._clearActionTimer();
+    if (this.sim) return;
+    this.actionTimer = setTimeout(() => this._handleActionTimeout(), ms);
+    this._scheduleBot();
+  }
+
+  // ---------- コンピューター ----------
+
+  // コンピューターの席、または切断して自動プレイになった人の番なら、少し待ってから手を打たせる。
+  _scheduleBot() {
+    this._clearBotTimer();
+    if (this.ended || this.sim || this.botDelayMs === null) return;
+    const actorId = this.pendingAction ? this.pendingAction.by : this.currentPlayerId;
+    const actor = actorId ? this.getPlayer(actorId) : null;
+    if (!actor || !(actor.isBot || actor.autoMode)) return;
+    let delay = this.pendingAction ? Math.min(this.botDelayMs, BOT_ACTION_DELAY_MS) : this.botDelayMs;
+    const last = this.effects[this.effects.length - 1];
+    if (this.botDelayMs > 0 && last && BOT_SLOW_EFFECTS.has(last.type) && Date.now() - last.at < 1500) delay += BOT_AFTER_EFFECT_EXTRA_MS;
+    const stamp = this._botStamp();
+    this.botTimer = setTimeout(() => {
+      this.botTimer = null;
+      if (this.ended || this._botStamp() !== stamp) return;
+      this.runBotStep(actorId);
+    }, delay);
+  }
+
+  _clearBotTimer() {
+    if (this.botTimer) {
+      clearTimeout(this.botTimer);
+      this.botTimer = null;
+    }
+  }
+
+  // 予約した時点から状態が変わっていないかを見分けるための目印
+  _botStamp() {
+    const pa = this.pendingAction;
+    return `${this.currentPlayerId}|${pa ? pa.type + ':' + pa.by : ''}|${this.effectSeq}|${this.passCount}|${this.field.cards.length}`;
+  }
+
+  // actorId の手番（または特殊効果の選択）をコンピューターに打たせる。打てたら true。
+  runBotStep(actorId) {
+    if (this.ended) return false;
+    const bot = require('./bot');
+    const pa = this.pendingAction;
+    try {
+      if (pa) {
+        if (pa.by !== actorId) return false;
+        let r;
+        if (pa.type === 'qbomber') r = this.resolveQBomber(actorId, bot.chooseQBomber(this, actorId));
+        else if (pa.type === 'sevenGive') r = this.resolveSevenGive(actorId, bot.chooseSevenGive(this, actorId));
+        else if (pa.type === 'tenDiscard') r = this.resolveTenDiscard(actorId, bot.chooseTenDiscard(this, actorId));
+        else if (pa.type === 'classExchange') r = this.resolveClassExchange(actorId, bot.chooseClassExchange(this, actorId));
+        if (r && r.ok) return true;
+        this._handleActionTimeout();
+        return true;
+      }
+      if (this.currentPlayerId !== actorId) return false;
+      const move = bot.chooseMove(this, actorId);
+      let r = null;
+      if (move && move.type === 'play') r = this.playCards(actorId, move.cardIds, move.stairsChoice);
+      else if (move && move.type === 'pass') r = this.pass(actorId);
+      if (r && r.ok) return true;
+    } catch (err) {
+      if (!this.sim) console.error('コンピューターの手の計算でエラー:', err);
+    }
+    // 万一うまく打てなかったときは、時間切れと同じ処理で進める
+    if (this.pendingAction) this._handleActionTimeout();
+    else if (this.currentPlayerId === actorId) this._handleTurnTimeout();
+    return true;
+  }
+
+  // 先読み用のコピー。タイマー・ログ・演出・イベント通知を持たない。
+  clone() {
+    const g = Object.create(Game.prototype);
+    EventEmitter.call(g);
+    g.sim = true;
+    g.botDelayMs = null;
+    g.botTimer = null;
+    g.turnTimer = null;
+    g.actionTimer = null;
+    g.players = this.players.map((p) => ({ ...p, hand: p.hand.slice() }));
+    g.seatOrder = this.seatOrder.slice();
+    g.totalPlayers = this.totalPlayers;
+    g.field = { hand: this.field.hand, cards: this.field.cards.slice(), ownerId: this.field.ownerId };
+    g.chain = { previousSuits: this.chain.previousSuits, mandatorySuits: this.chain.mandatorySuits };
+    g.revolution = this.revolution;
+    g.jbackActive = this.jbackActive;
+    g.passCount = this.passCount;
+    g.nextTopRank = this.nextTopRank;
+    g.nextBottomRank = this.nextBottomRank;
+    g.currentPlayerId = this.currentPlayerId;
+    g.pendingQueue = this.pendingQueue.map((q) => ({ ...q }));
+    g.pendingAction = this.pendingAction ? { ...this.pendingAction } : null;
+    g.finalContext = this.finalContext ? { ...this.finalContext, playedCards: this.finalContext.playedCards.slice() } : null;
+    g.enteredClasses = this.enteredClasses;
+    g.exchangeQueue = this.exchangeQueue.map((q) => ({ ...q }));
+    g._exchangeFirstPlayerId = this._exchangeFirstPlayerId;
+    g.log = [];
+    g.effects = [];
+    g.effectSeq = this.effectSeq;
+    g.ended = this.ended;
+    g.loserReveal = null;
+    g.goneCardIds = this.goneCardIds; // 先読みでは参照しないので共有でよい
+    g.knownHoldings = this.knownHoldings;
+    g.turnDeadline = null;
+    return g;
+  }
+
+  _rememberHolding(viewerIds, cards, holderId) {
+    if (this.sim) return;
+    for (const v of viewerIds) {
+      if (!this.knownHoldings.has(v)) this.knownHoldings.set(v, new Map());
+      const m = this.knownHoldings.get(v);
+      for (const c of cards) m.set(c.id, holderId);
+    }
+  }
+
+  _markGone(cards) {
+    if (this.sim) return;
+    for (const c of cards) this.goneCardIds.add(c.id);
   }
 
   _nextActivePlayerId(afterId) {
@@ -202,6 +347,7 @@ class Game extends EventEmitter {
         rank: p.rank,
         connected: p.connected,
         autoMode: p.autoMode,
+        isBot: p.isBot,
         isCurrentTurn: p.id === this.currentPlayerId,
         class: p.playerClass,
       })),
@@ -290,6 +436,7 @@ class Game extends EventEmitter {
     // ---- 確定：手札から取り除く ----
     const cardIdSet = new Set(cards.map((c) => c.id));
     player.hand = player.hand.filter((c) => !cardIdSet.has(c.id));
+    this._markGone(cards);
 
     this._clearTurnTimer();
 
@@ -419,6 +566,7 @@ class Game extends EventEmitter {
       const takenIds = new Set(taken.map((c) => c.id));
       giver.hand = giver.hand.filter((c) => !takenIds.has(c.id));
       receiver.hand = sortHand(receiver.hand.concat(taken));
+      this._rememberHolding([giver.id, receiver.id], taken, receiver.id);
       this._pushLog(`【カード交換】${giver.name} → ${receiver.name} へ ${taken.map((c) => cardLabel(c)).join('、')} を献上`, {
         visibleTo: [giver.id, receiver.id],
         publicMessage: `【カード交換】${giver.name} → ${receiver.name} へ ${taken.length}枚を献上`,
@@ -452,8 +600,7 @@ class Game extends EventEmitter {
       this._advanceExchangeQueue();
       return;
     }
-    this._clearActionTimer();
-    this.actionTimer = setTimeout(() => this._handleActionTimeout(), CLASS_EXCHANGE_TIMEOUT_MS);
+    this._armActionTimer(CLASS_EXCHANGE_TIMEOUT_MS);
     this.emit('update');
   }
 
@@ -481,6 +628,7 @@ class Game extends EventEmitter {
     const moved = chooser.hand.filter((c) => idSet.has(c.id));
     chooser.hand = chooser.hand.filter((c) => !idSet.has(c.id));
     target.hand = sortHand(target.hand.concat(moved));
+    this._rememberHolding([chooser.id, target.id], moved, target.id);
     this._pushLog(`【カード交換】${chooser.name} → ${target.name} へ ${moved.map((c) => cardLabel(c)).join('、')} を返却`, {
       visibleTo: [chooser.id, target.id],
       publicMessage: `【カード交換】${chooser.name} → ${target.name} へ ${moved.length}枚を返却`,
@@ -546,8 +694,7 @@ class Game extends EventEmitter {
         return;
       }
     }
-    this._clearActionTimer();
-    this.actionTimer = setTimeout(() => this._handleActionTimeout(), timeoutMs);
+    this._armActionTimer(timeoutMs);
     this.emit('update');
   }
 
@@ -572,6 +719,7 @@ class Game extends EventEmitter {
     for (const p of this.players) {
       if (p.status !== 'active') continue;
       const before = p.hand.length;
+      this._markGone(p.hand.filter((c) => !c.joker && numSet.has(c.rank)));
       p.hand = p.hand.filter((c) => !(!c.joker && numSet.has(c.rank)));
       const discarded = before - p.hand.length;
       if (discarded > 0) {
@@ -625,6 +773,7 @@ class Game extends EventEmitter {
       target.hand = sortHand(target.hand);
       if (!givenByTarget.has(target.id)) givenByTarget.set(target.id, []);
       givenByTarget.get(target.id).push(card);
+      this._rememberHolding([giver.id, target.id], [card], target.id);
     }
     for (const [targetId, cards] of givenByTarget) {
       const target = this.getPlayer(targetId);
@@ -666,6 +815,7 @@ class Game extends EventEmitter {
     const idSet = new Set(cardIds);
     const discarded = discarder.hand.filter((c) => idSet.has(c.id));
     discarder.hand = discarder.hand.filter((c) => !idSet.has(c.id));
+    this._markGone(discarded);
     if (discarded.length > 0) {
       this._pushLog(`${discarder.name} が10捨てで ${discarded.map((c) => cardLabel(c)).join(', ')} を捨てました`);
       this._pushEffect('discard', discarder.id, { count: discarded.length, reason: 'ten', cards: discarded.map((c) => ({ id: c.id, suit: c.suit, rank: c.rank, joker: c.joker })) });
@@ -790,6 +940,7 @@ class Game extends EventEmitter {
       this.ended = true;
       this._clearTurnTimer();
       this._clearActionTimer();
+      this._clearBotTimer();
       this._pushLog('ゲーム終了！');
       this.emit('gameEnd', this._rankingSummary());
       this.emit('update');
@@ -918,14 +1069,14 @@ class Game extends EventEmitter {
     if (!p) return;
     p.autoMode = autoMode;
     this.emit('update');
-    if (autoMode && this.currentPlayerId === playerId) {
-      this._handleTurnTimeout();
-    }
+    // 自動プレイになったら、その人の番（または選択待ち）をすぐコンピューターに任せる
+    this._scheduleBot();
   }
 
   destroy() {
     this._clearTurnTimer();
     this._clearActionTimer();
+    this._clearBotTimer();
   }
 }
 

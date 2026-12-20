@@ -17,6 +17,8 @@
 | `room:leave` | なし | ルーム退出。対戦中なら `voluntaryLeave` 扱いで即座に最下位確定 |
 | `player:avatar` | `{ avatar: Avatar \| null }` | 自分のアイコン（プリセット写真＋パン・ズーム）を変更する。ロビー・対戦中いつでも送信可能。サーバーは値を正規化して `room:state` を再送するのみで、ゲームロジックには一切関与しない |
 | `room:options` | `{ classRule?: boolean, miyakoOchi?: boolean }` | 連続対戦オプション（階級制・都落ち）のオン/オフ。オーナーのみ・非対戦中のみ有効（`error`で拒否）。`classRule` をオフにすると `miyakoOchi` も自動でオフになる |
+| `room:addBot` | なし | コンピューター（CPU）の席を1つ追加する。オーナーのみ・非対戦中のみ・7人未満のときのみ有効（`error`で拒否）。名前は `CPU1`, `CPU2`… |
+| `room:removeBot` | `{ playerId: string }` | コンピューターの席を外す。オーナーのみ・非対戦中のみ有効 |
 
 ### ゲーム系
 
@@ -61,7 +63,7 @@
   ownerId: string | null,
   started: boolean,   // ゲーム中か
   gameOver: boolean,  // ゲームが終了し結果画面を出すべきか
-  players: { id, name, connected, isOwner, avatar: Avatar | null }[],
+  players: { id, name, connected, isOwner, avatar: Avatar | null, isBot: boolean }[], // isBot: コンピューターの席
   minPlayers: 2,
   maxPlayers: 7,
   classRule: boolean,   // 階級制オプションのオン/オフ
@@ -86,7 +88,7 @@
 {
   players: {
     id, name, handCount, status,      // 'active'|'finished'|'foul'|'left'
-    rank: number | null, connected, autoMode, isCurrentTurn,
+    rank: number | null, connected, autoMode, isBot, isCurrentTurn, // isBot: コンピューターの席。autoMode: 切断して自動プレイ中の人
     class: 'daifugo'|'fugo'|'heimin'|'hinmin'|'daihinmin' | null, // 階級制が有効なゲームでのみ設定。このゲーム開始時点の階級で、ゲーム中は変化しない
   }[],
   field: { cards: Card[], kind: 'single'|'multi'|'stairs'|null, ownerId },

@@ -434,11 +434,26 @@ function renderLobby(state) {
     const crown = el('span', 'crown', p.isOwner ? '👑' : '');
     const name = el('span', 'name', p.name + (p.id === myPlayerId ? '（あなた）' : ''));
     li.append(avatar, dot, crown, name);
+    if (p.isBot) {
+      li.classList.add('bot');
+      li.append(el('span', 'bot-tag', 'コンピューター'));
+      if (state.ownerId === myPlayerId && !state.started) {
+        const rm = el('button', 'btn-mini bot-remove', '外す');
+        rm.type = 'button';
+        rm.addEventListener('click', () => socket.emit('room:removeBot', { playerId: p.id }));
+        li.append(rm);
+      }
+    }
     if (!p.connected) li.append(el('span', 'hint', '切断中'));
     list.appendChild(li);
   }
 
   const isOwner = state.ownerId === myPlayerId;
+  const addBotBtn = $('#btn-add-bot');
+  const canAddBot = isOwner && !state.started && state.players.length < state.maxPlayers;
+  addBotBtn.classList.toggle('hidden', !isOwner);
+  $('#add-bot-hint').classList.toggle('hidden', !isOwner);
+  addBotBtn.disabled = !canAddBot;
   const connectedCount = state.players.filter((p) => p.connected).length;
   const startBtn = $('#btn-start-game');
   startBtn.disabled = !(isOwner && connectedCount >= state.minPlayers);
@@ -446,7 +461,7 @@ function renderLobby(state) {
 
   const hint = $('#lobby-hint');
   if (!isOwner) hint.textContent = 'ルームオーナーの開始を待っています';
-  else if (connectedCount < state.minPlayers) hint.textContent = `開始には あと${state.minPlayers - connectedCount}人 必要です`;
+  else if (connectedCount < state.minPlayers) hint.textContent = `開始には あと${state.minPlayers - connectedCount}人 必要です（コンピューターも追加できます）`;
   else hint.textContent = `${state.players.length}人 参加中（最大${state.maxPlayers}人）`;
 
   const classToggle = $('#toggle-class-rule');
@@ -457,6 +472,10 @@ function renderLobby(state) {
   miyakoToggle.disabled = !isOwner || !state.classRule;
   $('#row-miyako-ochi').classList.toggle('disabled', !state.classRule);
 }
+
+$('#btn-add-bot').addEventListener('click', () => {
+  socket.emit('room:addBot');
+});
 
 $('#toggle-class-rule').addEventListener('change', (e) => {
   socket.emit('room:options', { classRule: e.target.checked });
@@ -608,7 +627,7 @@ function renderTop(state) {
       });
       avatarWrap.appendChild(editBtn);
     }
-    const name = el('div', 'pname', p.name + (p.id === myPlayerId ? '（あなた）' : '') + (p.autoMode ? ' 🤖' : '') + (!p.connected ? ' 📶' : ''));
+    const name = el('div', 'pname', p.name + (p.id === myPlayerId ? '（あなた）' : '') + (p.autoMode && !p.isBot ? ' 🤖' : '') + (!p.connected ? ' 📶' : ''));
     const count = el('div', 'pcount', p.status === 'active' ? `${p.handCount}枚` : (p.status === 'finished' ? '上がり' : p.status === 'foul' ? '反則負け' : '離脱'));
     chip.append(avatarWrap, name, count);
     fxDecorateChip(chip, p.id); // 直前に特殊効果を出した人に、効果名のタグと光る枠を付ける

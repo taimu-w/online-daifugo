@@ -9,6 +9,7 @@ const MIN_PLAYERS = 2;
 const DISCONNECT_GRACE_MS = 60 * 1000;
 const ROOM_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // 紛らわしい文字を除外
 const CUSTOM_ROOM_CODE_MAX_LENGTH = 20;
+const BOT_NAME_PREFIX = 'CPU';
 
 // アイコンまわり。各プレイヤーが端末で切り抜いた小さな画像（data URL）をそのまま中継する。
 // サーバーはメモリに置くだけでディスクには保存しない（Render無料プランの再起動でも端末側から再送される）。
@@ -43,7 +44,7 @@ function normalizeCustomRoomCode(raw) {
 class Room {
   constructor(code) {
     this.code = code;
-    this.players = new Map(); // playerId -> {id, name, connected, disconnectTimer}
+    this.players = new Map(); // playerId -> {id, name, connected, disconnectTimer, isBot}
     this.ownerId = null;
     this.game = null;
     this.createdAt = Date.now();
@@ -60,15 +61,32 @@ class Room {
     return Array.from(this.players.values());
   }
 
+  get humanList() {
+    return this.playerList.filter((p) => !p.isBot);
+  }
+
+  get botList() {
+    return this.playerList.filter((p) => p.isBot);
+  }
+
   addPlayer(name, avatar) {
-    if (this.players.size >= MAX_PLAYERS) return { error: 'ルームが満員です（最大7人）' };
+    if (this.players.size >= MAX_PLAYERS) {
+      // 満員でもコンピューターが座っていれば、人に席を譲る（対戦中は席を動かさない）
+      const bots = this.botList;
+      if (bots.length > 0 && !(this.game && !this.game.ended)) {
+        this.players.delete(bots[bots.length - 1].id);
+      } else {
+        return { error: 'ルームが満員です（最大7人）' };
+      }
+    }
     const id = genId();
     const player = {
       id,
-      name: name || `プレイヤー${this.players.size + 1}`,
+      name: name || `プレイヤー${this.humanList.length + 1}`,
       connected: true,
       disconnectTimer: null,
       avatar: normalizeAvatar(avatar),
+      isBot: false,
     };
     this.players.set(id, player);
     if (!this.ownerId) this.ownerId = id;
@@ -77,6 +95,35 @@ class Room {
 
   getPlayer(id) {
     return this.players.get(id);
+  }
+
+  // 人数が足りないとき用のコンピューターの席。オーナーだけが、対戦していないときに出し入れできる。
+  addBot(byPlayerId) {
+    if (byPlayerId !== this.ownerId) return { ok: false, error: 'ルームオーナーのみコンピューターを追加できます' };
+    if (this.game && !this.game.ended) return { ok: false, error: 'ゲーム中はコンピューターを追加できません' };
+    if (this.players.size >= MAX_PLAYERS) return { ok: false, error: 'ルームが満員です（最大7人）' };
+    const usedNames = new Set(this.playerList.map((p) => p.name));
+    let n = 1;
+    while (usedNames.has(`${BOT_NAME_PREFIX}${n}`)) n++;
+    const id = 'cpu_' + genId();
+    this.players.set(id, {
+      id,
+      name: `${BOT_NAME_PREFIX}${n}`,
+      connected: true,
+      disconnectTimer: null,
+      avatar: null,
+      isBot: true,
+    });
+    return { ok: true };
+  }
+
+  removeBot(byPlayerId, botId) {
+    if (byPlayerId !== this.ownerId) return { ok: false, error: 'ルームオーナーのみコンピューターを外せます' };
+    if (this.game && !this.game.ended) return { ok: false, error: 'ゲーム中はコンピューターを外せません' };
+    const p = this.players.get(botId);
+    if (!p || !p.isBot) return { ok: false, error: 'そのコンピューターは見つかりません' };
+    this.players.delete(botId);
+    return { ok: true };
   }
 
   setAvatar(id, avatar) {
@@ -96,7 +143,7 @@ class Room {
 
   transferOwnerIfNeeded() {
     if (this.ownerId && this.players.has(this.ownerId)) return;
-    const remaining = this.playerList;
+    const remaining = this.humanList; // コンピューターはオーナーにならない
     this.ownerId = remaining.length > 0 ? remaining[0].id : null;
   }
 
@@ -106,8 +153,9 @@ class Room {
     this.transferOwnerIfNeeded();
   }
 
+  // 人が1人もいなければ空（コンピューターだけが残ったルームは片付ける）
   isEmpty() {
-    return this.players.size === 0;
+    return this.humanList.length === 0;
   }
 
   lobbyState() {
@@ -116,7 +164,7 @@ class Room {
       ownerId: this.ownerId,
       started: !!(this.game && !this.game.ended),
       gameOver: !!(this.game && this.game.ended),
-      players: this.playerList.map((p) => ({ id: p.id, name: p.name, connected: p.connected, isOwner: p.id === this.ownerId, avatar: p.avatar })),
+      players: this.playerList.map((p) => ({ id: p.id, name: p.name, connected: p.connected, isOwner: p.id === this.ownerId, avatar: p.avatar, isBot: !!p.isBot })),
       minPlayers: MIN_PLAYERS,
       maxPlayers: MAX_PLAYERS,
       classRule: this.classRule,
@@ -144,7 +192,7 @@ class Room {
   startGame(byPlayerId) {
     const check = this.canStart(byPlayerId);
     if (!check.ok) return check;
-    const roster = this.playerList.filter((p) => p.connected).map((p) => ({ id: p.id, name: p.name }));
+    const roster = this.playerList.filter((p) => p.connected).map((p) => ({ id: p.id, name: p.name, isBot: !!p.isBot }));
 
     let exchangePlan = null;
     let enteredClasses = null;
@@ -164,7 +212,10 @@ class Room {
       }
     }
 
-    this.game = new Game(roster, { exchangePlan, enteredClasses, firstPlayerId });
+    const gameOptions = { exchangePlan, enteredClasses, firstPlayerId };
+    // 動作確認用：環境変数 BOT_DELAY_MS でコンピューターの待ち時間を変えられる
+    if (process.env.BOT_DELAY_MS !== undefined && process.env.BOT_DELAY_MS !== '') gameOptions.botDelayMs = Number(process.env.BOT_DELAY_MS);
+    this.game = new Game(roster, gameOptions);
     return { ok: true, game: this.game };
   }
 

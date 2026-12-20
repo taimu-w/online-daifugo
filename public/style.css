@@ -261,6 +261,17 @@ button {
 .lobby-players li .crown { color: var(--accent-strong); }
 .lobby-players li .avatar { width: 28px; height: 28px; font-size: 0.78rem; }
 .lobby-players li .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lobby-players li .bot-tag {
+  font-size: 0.7rem;
+  color: var(--text-dim);
+  border: 1px solid #2c6b52;
+  border-radius: 999px;
+  padding: 2px 8px;
+  flex: 0 0 auto;
+}
+.lobby-players li .bot-remove { flex: 0 0 auto; padding: 4px 10px; }
+.add-bot-btn { width: 100%; margin: -6px 0 6px; }
+.add-bot-hint { margin: 0 0 14px; font-size: 0.75rem; }
 
 .hint { color: var(--text-dim); font-size: 0.85rem; text-align: center; min-height: 1.2em; }
 .lobby-actions { margin-top: auto; padding-top: 20px; display: flex; flex-direction: column; gap: 10px; }

@@ -153,6 +153,22 @@ io.on('connection', (socket) => {
     broadcastLobby(room);
   });
 
+  socket.on('room:addBot', () => {
+    const { room, player } = getRoomAndPlayer();
+    if (!room || !player) return;
+    const result = room.addBot(player.id);
+    if (!result.ok) return socket.emit('error', { message: result.error });
+    broadcastLobby(room);
+  });
+
+  socket.on('room:removeBot', ({ playerId } = {}) => {
+    const { room, player } = getRoomAndPlayer();
+    if (!room || !player) return;
+    const result = room.removeBot(player.id, playerId);
+    if (!result.ok) return socket.emit('error', { message: result.error });
+    broadcastLobby(room);
+  });
+
   socket.on('game:play', ({ cardIds, stairsChoice } = {}) => {
     const { room, player } = getRoomAndPlayer();
     if (!room || !player || !room.game) return;
