@@ -29,18 +29,39 @@ function assignClasses(orderedIds) {
   return map;
 }
 
-// classAssignments: assignClasses() の戻り値。tributeBoostPlayerId: 都落ちにより
-// 献上枚数が増えるプレイヤーID（該当なしなら null）。
+// 前回の順位と今回の参加者から、今回の階級を決める。
+// lastOrderedIds: 前回の順位が良い順のプレイヤーID。rosterIds: 今回の参加者ID（席順）。
+// - 前回から続けて参加する人だけで順位を詰め直す（大富豪が抜けたら富豪が大富豪になる、など）
+// - 前回いなかった人（途中から入った人・新しく入った人）は平民
+// - 階級の数は今回の人数で決まる（富豪・貧民は4人以上のときだけ）。続けて参加する人が足りない分は平民
+function assignClassesForRoster(lastOrderedIds, rosterIds) {
+  const roster = new Set(rosterIds);
+  const cont = lastOrderedIds.filter((id) => roster.has(id));
+  const n = rosterIds.length;
+  const c = cont.length;
+  const map = new Map();
+  for (const id of rosterIds) map.set(id, 'heimin');
+  if (c >= 2) {
+    map.set(cont[0], 'daifugo');
+    map.set(cont[c - 1], 'daihinmin');
+  }
+  if (n >= 4 && c >= 4) {
+    map.set(cont[1], 'fugo');
+    map.set(cont[c - 2], 'hinmin');
+  }
+  return map;
+}
+
+// classAssignments: assignClasses() / assignClassesForRoster() の戻り値。
 // 戻り値: [{ giverId, receiverId, tributeCount, returnCount }]
-//   giverId が receiverId へ tributeCount 枚を強制献上し、receiver は returnCount 枚を選んで返す。
-function buildExchangePlan(classAssignments, tributeBoostPlayerId) {
+//   giverId が receiverId へ tributeCount 枚を献上し、receiver は returnCount 枚を選んで返す。
+function buildExchangePlan(classAssignments) {
   const byClass = {};
   for (const [id, cls] of classAssignments) byClass[cls] = id;
 
   const plan = [];
   if (byClass.daifugo && byClass.daihinmin) {
-    const tributeCount = tributeBoostPlayerId && tributeBoostPlayerId === byClass.daihinmin ? 3 : 2;
-    plan.push({ giverId: byClass.daihinmin, receiverId: byClass.daifugo, tributeCount, returnCount: 2 });
+    plan.push({ giverId: byClass.daihinmin, receiverId: byClass.daifugo, tributeCount: 2, returnCount: 2 });
   }
   if (byClass.fugo && byClass.hinmin) {
     plan.push({ giverId: byClass.hinmin, receiverId: byClass.fugo, tributeCount: 1, returnCount: 1 });
@@ -48,4 +69,4 @@ function buildExchangePlan(classAssignments, tributeBoostPlayerId) {
   return plan;
 }
 
-module.exports = { CLASS_LABEL, assignClasses, buildExchangePlan };
+module.exports = { CLASS_LABEL, assignClasses, assignClassesForRoster, buildExchangePlan };

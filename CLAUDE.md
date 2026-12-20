@@ -4,7 +4,7 @@ Claude Code がこのリポジトリで作業する際のガイドです。
 
 ## プロジェクト概要
 
-最大7人対戦のオンライン大富豪Webアプリ（Node.js + Express + Socket.IO、ビルド不要のバニラJSクライアント）。
+最大8人対戦のオンライン大富豪Webアプリ（ルームは1つだけ）（Node.js + Express + Socket.IO、ビルド不要のバニラJSクライアント）。
 ルール仕様の正は [`大富豪_要件仕様書_v1.1.md`](大富豪_要件仕様書_v1.1.md)。実装の内部設計は [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)、通信仕様は [`docs/SOCKET_API.md`](docs/SOCKET_API.md) を参照。ルール周りの変更は必ずこの3つのドキュメントとの整合を確認すること。
 
 ## 起動・開発コマンド

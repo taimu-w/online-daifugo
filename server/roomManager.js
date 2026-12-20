@@ -2,13 +2,13 @@
 
 const crypto = require('crypto');
 const Game = require('./game/Game');
-const { assignClasses, buildExchangePlan } = require('./game/classRules');
+const { assignClassesForRoster, buildExchangePlan } = require('./game/classRules');
 
-const MAX_PLAYERS = 7;
+const MAX_PLAYERS = 8;
 const MIN_PLAYERS = 2;
 const DISCONNECT_GRACE_MS = 60 * 1000;
-const ROOM_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // 紛らわしい文字を除外
-const CUSTOM_ROOM_CODE_MAX_LENGTH = 20;
+// ルームは1つだけ。入るときにIDを打たなくてよいよう、固定のコードで常に用意しておく
+const MAIN_ROOM_CODE = 'MAIN';
 const BOT_NAME_PREFIX = 'CPU';
 
 // アイコンまわり。各プレイヤーが端末で切り抜いた小さな画像（data URL）をそのまま中継する。
@@ -29,18 +29,6 @@ function genId() {
   return crypto.randomBytes(12).toString('hex');
 }
 
-function genRoomCode(existingCodes) {
-  let code;
-  do {
-    code = Array.from({ length: 6 }, () => ROOM_CODE_CHARS[Math.floor(Math.random() * ROOM_CODE_CHARS.length)]).join('');
-  } while (existingCodes.has(code));
-  return code;
-}
-
-function normalizeCustomRoomCode(raw) {
-  return (raw || '').trim().toUpperCase();
-}
-
 class Room {
   constructor(code) {
     this.code = code;
@@ -54,7 +42,25 @@ class Room {
     this.classRule = false;
     this.miyakoOchi = false;
     this.lastRanking = null; // [{id, rank}] 直前に終了したゲームの結果（このルームで一度も終わっていなければnull）
-    this.tributeBoostPlayerId = null; // 都落ち発生時、次回の献上を3枚に増やすプレイヤーID
+  }
+
+  // 人が誰もいなくなったとき用。設定（階級制・都落ち）だけ残して最初の状態に戻す
+  reset() {
+    if (this.game) this.game.destroy();
+    for (const p of this.players.values()) if (p.disconnectTimer) clearTimeout(p.disconnectTimer);
+    this.players = new Map();
+    this.ownerId = null;
+    this.game = null;
+    this.lastRanking = null;
+  }
+
+  get inGame() {
+    return !!(this.game && !this.game.ended);
+  }
+
+  // いま対戦中のゲームに入っている人か（対戦中に入ってきた人は次の対戦から）
+  isInCurrentGame(id) {
+    return !!(this.inGame && this.game.getPlayer(id));
   }
 
   get playerList() {
@@ -70,14 +76,12 @@ class Room {
   }
 
   addPlayer(name, avatar) {
-    if (this.players.size >= MAX_PLAYERS) {
-      // 満員でもコンピューターが座っていれば、人に席を譲る（対戦中は席を動かさない）
+    if (this.humanList.length >= MAX_PLAYERS) return { error: `ルームが満員です（最大${MAX_PLAYERS}人）` };
+    if (this.players.size >= MAX_PLAYERS && !this.inGame) {
+      // 満員でもコンピューターが座っていれば、人に席を譲る。
+      // 対戦中は席を動かさず、次の対戦を始めるときに譲る（trimSeats）
       const bots = this.botList;
-      if (bots.length > 0 && !(this.game && !this.game.ended)) {
-        this.players.delete(bots[bots.length - 1].id);
-      } else {
-        return { error: 'ルームが満員です（最大7人）' };
-      }
+      this.players.delete(bots[bots.length - 1].id);
     }
     const id = genId();
     const player = {
@@ -101,7 +105,7 @@ class Room {
   addBot(byPlayerId) {
     if (byPlayerId !== this.ownerId) return { ok: false, error: 'ルームオーナーのみコンピューターを追加できます' };
     if (this.game && !this.game.ended) return { ok: false, error: 'ゲーム中はコンピューターを追加できません' };
-    if (this.players.size >= MAX_PLAYERS) return { ok: false, error: 'ルームが満員です（最大7人）' };
+    if (this.players.size >= MAX_PLAYERS) return { ok: false, error: `ルームが満員です（最大${MAX_PLAYERS}人）` };
     const usedNames = new Set(this.playerList.map((p) => p.name));
     let n = 1;
     while (usedNames.has(`${BOT_NAME_PREFIX}${n}`)) n++;
@@ -164,7 +168,16 @@ class Room {
       ownerId: this.ownerId,
       started: !!(this.game && !this.game.ended),
       gameOver: !!(this.game && this.game.ended),
-      players: this.playerList.map((p) => ({ id: p.id, name: p.name, connected: p.connected, isOwner: p.id === this.ownerId, avatar: p.avatar, isBot: !!p.isBot })),
+      players: this.playerList.map((p) => ({
+        id: p.id,
+        name: p.name,
+        connected: p.connected,
+        isOwner: p.id === this.ownerId,
+        avatar: p.avatar,
+        isBot: !!p.isBot,
+        // 対戦中に入ってきて、次の対戦から加わる人
+        waiting: this.inGame && !this.game.getPlayer(p.id),
+      })),
       minPlayers: MIN_PLAYERS,
       maxPlayers: MAX_PLAYERS,
       classRule: this.classRule,
@@ -181,6 +194,17 @@ class Room {
     return { ok: true };
   }
 
+  // 席を整える：切断したまま戻らなかった人を外し、人が8人を超えないようコンピューターが席を譲る
+  trimSeats() {
+    for (const p of this.playerList) {
+      if (!p.isBot && !p.connected && p.graceExpired) this.removePlayerFromRoom(p.id);
+    }
+    while (this.playerList.filter((p) => p.connected).length > MAX_PLAYERS && this.botList.length > 0) {
+      const bots = this.botList;
+      this.players.delete(bots[bots.length - 1].id);
+    }
+  }
+
   canStart(byPlayerId) {
     if (byPlayerId !== this.ownerId) return { ok: false, error: 'ルームオーナーのみ開始できます' };
     if (this.game && !this.game.ended) return { ok: false, error: 'すでにゲーム中です' };
@@ -192,69 +216,44 @@ class Room {
   startGame(byPlayerId) {
     const check = this.canStart(byPlayerId);
     if (!check.ok) return check;
-    const roster = this.playerList.filter((p) => p.connected).map((p) => ({ id: p.id, name: p.name, isBot: !!p.isBot }));
+    this.trimSeats();
+    const roster = this.playerList.filter((p) => p.connected).slice(0, MAX_PLAYERS).map((p) => ({ id: p.id, name: p.name, isBot: !!p.isBot }));
+    if (roster.length < MIN_PLAYERS) return { ok: false, error: `開始には${MIN_PLAYERS}人以上必要です` };
 
     let exchangePlan = null;
     let enteredClasses = null;
-    let firstPlayerId = null;
 
     if (this.classRule && this.lastRanking) {
-      const rosterIds = new Set(roster.map((p) => p.id));
-      const lastIds = new Set(this.lastRanking.map((r) => r.id));
-      const sameRoster = rosterIds.size === lastIds.size && [...rosterIds].every((id) => lastIds.has(id));
-      if (sameRoster) {
-        const orderedIds = this.lastRanking.slice().sort((a, b) => a.rank - b.rank).map((r) => r.id);
-        enteredClasses = assignClasses(orderedIds);
-        const boostId = this.miyakoOchi ? this.tributeBoostPlayerId : null;
-        exchangePlan = buildExchangePlan(enteredClasses, boostId);
-        // 前回の大貧民が今回の先手（大貧民から始まるのが階級制の慣習）
-        for (const [id, cls] of enteredClasses) if (cls === 'daihinmin') firstPlayerId = id;
-      }
+      // 前回から続けて参加する人で順位を詰め直し、新しく入った人は平民にする（classRules.js#assignClassesForRoster）
+      const orderedIds = this.lastRanking.slice().sort((a, b) => a.rank - b.rank).map((r) => r.id);
+      enteredClasses = assignClassesForRoster(orderedIds, roster.map((p) => p.id));
+      exchangePlan = buildExchangePlan(enteredClasses);
     }
 
-    const gameOptions = { exchangePlan, enteredClasses, firstPlayerId };
+    // 先手は階級制でも♠3を持っている人（カード交換のあと）
+    const gameOptions = { exchangePlan, enteredClasses, firstPlayerId: null, miyakoOchi: !!(this.classRule && this.miyakoOchi && enteredClasses) };
     // 動作確認用：環境変数 BOT_DELAY_MS でコンピューターの待ち時間を変えられる
     if (process.env.BOT_DELAY_MS !== undefined && process.env.BOT_DELAY_MS !== '') gameOptions.botDelayMs = Number(process.env.BOT_DELAY_MS);
     this.game = new Game(roster, gameOptions);
     return { ok: true, game: this.game };
   }
 
-  // ゲーム終了時に呼ぶ。次回の階級判定・都落ち判定のために結果を保存する。
-  recordGameResult(ranking, enteredClasses) {
+  // ゲーム終了時に呼ぶ。次回の階級判定のために結果を保存し、席を整える。
+  recordGameResult(ranking) {
     this.lastRanking = ranking.map((r) => ({ id: r.id, rank: r.rank }));
-    this.tributeBoostPlayerId = null;
-    if (enteredClasses) {
-      const total = ranking.length;
-      for (const r of ranking) {
-        if (enteredClasses.get(r.id) === 'daifugo' && r.rank === total) {
-          this.tributeBoostPlayerId = r.id; // 都落ち発生：次回は献上3枚
-        }
-      }
-    }
+    this.trimSeats();
   }
 }
 
 class RoomManager {
   constructor() {
     this.rooms = new Map();
+    this.rooms.set(MAIN_ROOM_CODE, new Room(MAIN_ROOM_CODE));
   }
 
-  createRoom(customCode) {
-    let code;
-    if (customCode) {
-      const normalized = normalizeCustomRoomCode(customCode);
-      if (!normalized) return { error: 'ルームIDを入力してください' };
-      if (normalized.length > CUSTOM_ROOM_CODE_MAX_LENGTH) {
-        return { error: `ルームIDは${CUSTOM_ROOM_CODE_MAX_LENGTH}文字以内で入力してください` };
-      }
-      if (this.rooms.has(normalized)) return { error: 'このルームIDは既に使用されています' };
-      code = normalized;
-    } else {
-      code = genRoomCode(new Set(this.rooms.keys()));
-    }
-    const room = new Room(code);
-    this.rooms.set(code, room);
-    return { room };
+  // ルームは1つだけ。入ってくる人はみんなここに入る
+  getMainRoom() {
+    return this.rooms.get(MAIN_ROOM_CODE);
   }
 
   getRoom(code) {
@@ -263,11 +262,8 @@ class RoomManager {
 
   deleteRoomIfEmpty(code) {
     const room = this.rooms.get(code);
-    if (room && room.isEmpty()) {
-      if (room.game) room.game.destroy();
-      this.rooms.delete(code);
-    }
+    if (room && room.isEmpty()) room.reset(); // ルームそのものは消さず、最初の状態に戻す
   }
 }
 
-module.exports = { RoomManager, MAX_PLAYERS, MIN_PLAYERS, DISCONNECT_GRACE_MS };
+module.exports = { RoomManager, MAX_PLAYERS, MIN_PLAYERS, DISCONNECT_GRACE_MS, MAIN_ROOM_CODE };

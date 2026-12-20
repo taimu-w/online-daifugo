@@ -34,9 +34,10 @@ function wireGame(room) {
   wiredGames.add(game);
   game.on('update', () => broadcastGame(room));
   game.on('gameEnd', (ranking) => {
-    room.recordGameResult(ranking, game.enteredClasses);
+    room.recordGameResult(ranking);
     broadcastGame(room);
     broadcastLobby(room);
+    manager.deleteRoomIfEmpty(room.code);
   });
 }
 
@@ -51,12 +52,10 @@ io.on('connection', (socket) => {
     return { room, player };
   }
 
-  socket.on('room:create', ({ name, roomCode, avatar } = {}) => {
-    const { room, error: roomError } = manager.createRoom(roomCode);
-    if (roomError) {
-      socket.emit('error', { message: roomError });
-      return;
-    }
+  // ルームは1つだけなので、名前を入れて入るだけ。対戦中なら観戦しながら次の対戦を待つ。
+  // （room:create は古い画面からの接続用に残している。どちらも同じルームに入る）
+  function enterMainRoom({ name, avatar } = {}) {
+    const room = manager.getMainRoom();
     const { player, error } = room.addPlayer(name, avatar);
     if (error) {
       socket.emit('error', { message: error });
@@ -68,40 +67,23 @@ io.on('connection', (socket) => {
     socket.data.playerId = player.id;
     socket.emit('joined', { playerId: player.id, roomCode: room.code, name: player.name });
     broadcastLobby(room);
-  });
+    if (room.game) socket.emit('game:state', room.game.getPublicState(player.id));
+  }
 
-  socket.on('room:join', ({ roomCode, name, avatar } = {}) => {
-    const room = manager.getRoom(roomCode);
-    if (!room) {
-      socket.emit('error', { message: 'ルームが見つかりません' });
-      return;
-    }
-    if (room.game && !room.game.ended) {
-      socket.emit('error', { message: 'ゲーム中は参加できません' });
-      return;
-    }
-    const { player, error } = room.addPlayer(name, avatar);
-    if (error) {
-      socket.emit('error', { message: error });
-      return;
-    }
-    player.socketId = socket.id;
-    socket.join(room.code);
-    socket.data.roomCode = room.code;
-    socket.data.playerId = player.id;
-    socket.emit('joined', { playerId: player.id, roomCode: room.code, name: player.name });
-    broadcastLobby(room);
-  });
+  socket.on('room:join', (payload) => enterMainRoom(payload));
+  socket.on('room:create', (payload) => enterMainRoom(payload));
 
   socket.on('room:rejoin', ({ roomCode, playerId } = {}) => {
     const room = manager.getRoom(roomCode);
     if (!room || !room.getPlayer(playerId)) {
-      socket.emit('error', { message: 'セッションが見つかりません。新しく参加してください' });
+      // 前の接続の席がもう無い（サーバーの再起動など）。画面側は黙ってホームに戻す
+      socket.emit('session:expired');
       return;
     }
     const player = room.getPlayer(playerId);
     room.clearDisconnectTimer(playerId);
     player.connected = true;
+    player.graceExpired = false;
     player.socketId = socket.id;
     socket.join(room.code);
     socket.data.roomCode = room.code;
@@ -222,6 +204,13 @@ io.on('connection', (socket) => {
     if (!result.ok) socket.emit('error', { message: result.error });
   });
 
+  socket.on('game:confirm', () => {
+    const { room, player } = getRoomAndPlayer();
+    if (!room || !player || !room.game) return;
+    const result = room.game.ackConfirm(player.id);
+    if (!result.ok) socket.emit('error', { message: result.error });
+  });
+
   socket.on('game:forfeit', () => {
     const { room, player } = getRoomAndPlayer();
     if (!room || !player || !room.game) return;
@@ -238,9 +227,10 @@ io.on('connection', (socket) => {
     if (room.game) broadcastGame(room);
 
     player.disconnectTimer = setTimeout(() => {
+      player.disconnectTimer = null;
       if (player.connected) return;
-      const activeGame = room.game && !room.game.ended;
-      if (activeGame) {
+      player.graceExpired = true; // 対戦が終わったら席から外す（Room#trimSeats）
+      if (room.isInCurrentGame(player.id)) {
         room.game.setAutoMode(player.id, true);
         broadcastGame(room);
       } else {

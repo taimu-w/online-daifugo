@@ -33,6 +33,15 @@ let fxHistory = [];          // [{ seq, playerId, title, theme }]
 let fxResultCelebrated = false;
 let fxPlayRects = null;      // { at, rects: Map<cardId, DOMRect> } 自分が出したカードの手札上の位置
 let fxLastFieldSig = null;
+// 捨て札が燃えている間は次の演出を始めない。燃え終わる時刻（Date.now() 基準）
+let fxBusyUntil = 0;
+let fxPlayNextTimer = null;
+let fxPlayActionsTimer = null;
+
+// 燃える演出の残り時間（ミリ秒）。0 なら次の演出に進んでよい
+function fxBusyMs() {
+  return Math.max(0, fxBusyUntil - Date.now());
+}
 
 function fxEnabled() {
   try { return localStorage.getItem(FX_PREF_KEY) !== 'off'; } catch { return true; }
@@ -45,6 +54,7 @@ function fxSetEnabled(on) {
   } catch { /* noop */ }
   if (!on) {
     fxQueue.length = 0;
+    fxBusyUntil = 0;
     fxClearParticles();
   }
 }
@@ -92,6 +102,8 @@ function fxDescribe(e) {
       return { title: `${e.rank}位で上がり`, sub: e.rank === 1 ? 'トップ通過' : '', theme: 'gold', size: e.rank === 1 ? 'big' : 'small', burst: e.rank === 1 ? 160 : 70, sparkle: true };
     case 'foul':
       return { title: '反則負け', sub: '', theme: 'red', size: 'small', shake: 'light' };
+    case 'miyakoOchi':
+      return { title: '都落ち', sub: '大富豪が1位を逃して大貧民に', theme: 'violet', size: 'big', shake: 'strong', ring: true, burst: 90 };
     default:
       return null;
   }
@@ -202,6 +214,14 @@ function fxRenderHistory() {
 
 function fxPlayNext() {
   if (fxPlaying) return;
+  if (fxQueue.length === 0) return;
+  const busy = fxBusyMs();
+  if (busy > 0) {
+    // 捨て札が燃え終わってから次のカットインを出す
+    clearTimeout(fxPlayNextTimer);
+    fxPlayNextTimer = setTimeout(fxPlayNext, busy + 40);
+    return;
+  }
   const e = fxQueue.shift();
   if (!e) return;
   const d = fxDescribe(e);
@@ -814,9 +834,16 @@ const FX_TIMEOUT_SUB = {
   classExchange: '自動で返した',
 };
 
-// renderGame の最後に呼ぶ。たまった演出を少しずつずらして再生する
+// renderGame の最後に呼ぶ。たまった演出を少しずつずらして再生する。
+// 捨て札が燃えている間に来た演出は、燃え終わってからまとめて再生する
 function fxPlayActions() {
   if (fxActionQueue.length === 0) return;
+  const busy = fxBusyMs();
+  if (busy > 0) {
+    clearTimeout(fxPlayActionsTimer);
+    fxPlayActionsTimer = setTimeout(fxPlayActions, busy + 40);
+    return;
+  }
   const batch = fxActionQueue.splice(0, fxActionQueue.length);
   const timedOutPass = new Set(batch.filter((e) => e.type === 'timeout' && e.what === 'pass').map((e) => e.playerId));
   const hasBomb = batch.some((e) => e.type === 'bomb');
@@ -824,8 +851,10 @@ function fxPlayActions() {
   const discardTotal = discards.length;
   const discardIndex = new Map(discards.map((e, i) => [e, i]));
   let step = 0;
+  let burnEnd = 0; // このまとまりの中で捨て札が燃え終わるまでの時間。あとに続く演出はそれまで待たせる
+  const motion = fxMotionAllowed() && typeof Element.prototype.animate === 'function';
   for (const e of batch) {
-    const delay = step * 90;
+    const delay = Math.max(step * 90, e.type === 'discard' ? 0 : burnEnd);
     switch (e.type) {
       case 'pass':
         if (timedOutPass.has(e.playerId)) break; // 時間切れの判子にまとめる
@@ -871,6 +900,10 @@ function fxPlayActions() {
         const label = name ? `${name}が${e.count}枚捨てた` : `${e.count}枚捨てた`;
         fxFlyCards(fxHandOrSeatPoint(e.playerId), to, e.cards || null, e.count, 'burn', d0, label);
         fxFloatCount(fxSeatPoint(e.playerId), `-${e.count}`, false, d0);
+        if (motion) {
+          const shown = Math.min(e.count, 6);
+          burnEnd = Math.max(burnEnd, d0 + 620 + (shown - 1) * 70 + FX_BURN_HOLD_MS + FX_BURN_MS + 150);
+        }
         step++;
         break;
       }
@@ -878,4 +911,5 @@ function fxPlayActions() {
         break;
     }
   }
+  if (burnEnd > 0) fxBusyUntil = Math.max(fxBusyUntil, Date.now() + burnEnd);
 }

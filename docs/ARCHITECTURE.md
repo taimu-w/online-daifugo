@@ -35,13 +35,15 @@ server/game/Game.js    … 1ゲームの状態機械（手札・場・革命・�
 - `room:addBot` / `room:removeBot` でオーナーがロビーのコンピューターの席を出し入れする（`Room#addBot` / `Room#removeBot`）。
 
 ### `server/roomManager.js`
-- `RoomManager`: ルームコードの発行と`Room`インスタンスの管理。デフォルトはランダムな6桁だが、`createRoom(customCode)` で作成者が任意の文字列（20文字以内、大文字に正規化、重複不可）を指定することもできる。
-- `Room`: 参加者リスト、オーナー、ゲームインスタンスを保持。オーナー退出時の自動移譲（`transferOwnerIfNeeded`）、最大7人/最小2人などロビー側のルールはここに閉じている。
+- `RoomManager`: ルームは1つだけ（コード `MAIN`）。起動時に作っておき、`getMainRoom()` で返す。入る人はみんなこのルームに入る（`room:join`。古い画面からの `room:create` も同じ扱い）。人が誰もいなくなっても消さず、`Room#reset()` で最初の状態（設定の階級制・都落ちだけ残す）に戻す。
+- `Room`: 参加者リスト、オーナー、ゲームインスタンスを保持。オーナー退出時の自動移譲（`transferOwnerIfNeeded`）、最大8人/最小2人などロビー側のルールはここに閉じている。
+- 対戦中に入ってきた人は `Room.players` には入るが、そのゲームの `Game.players` にはいない（観戦）。`lobbyState()` の `waiting` で示し、次の `startGame()` で加わる。`broadcastGame` はルームの全員に送るので観戦中の人にも盤面が届く（`myHand` は空）。
+- `trimSeats()`: 対戦の終わり（`recordGameResult`）と開始のときに席を整える。切断したまま60秒戻らなかった人（`graceExpired`）を外し、人とコンピューターを合わせて8人を超えるときはコンピューターが席を譲る。
 - ゲームが始まると `Room.game`（`Game`インスタンス）を1つ保持する。ゲーム終了後も`Room`は保持され続け、「もう一度プレイ」で同じルームに新しい`Game`を生成し直す（仕様書2章の「ゲーム状態は毎回初期化」に対応）。
 - プレイヤーのアイコン（`avatar`: 端末で切り抜いた小さな画像の data URL）も `Room.players` の各エントリが保持する。表示専用のデータで判定に一切使わないため、あえて `Game.js` には持ち込まず `Room`（ロビー層）止まりにしている。`player:avatar` イベントで対戦中でも更新でき、`lobbyState()` 経由で全員にブロードキャストされる（[docs/SOCKET_API.md](SOCKET_API.md) 参照）。
-- `Room.classRule` / `Room.miyakoOchi`: 連続対戦オプション（階級制・都落ち）のオン/オフ。`setOptions()` でオーナーのみ・非対戦中のみ変更可。`Room.lastRanking`（直前ゲームの順位）と `Room.tributeBoostPlayerId`（都落ちにより次回献上3枚になるプレイヤー）を保持し、`startGame()` で前回結果から階級・カード交換プランを組み立てて `Game` に渡す。`gameEnd` イベント購読側（`server/index.js#wireGame`）が `Room.recordGameResult(ranking, game.enteredClasses)` を呼び、次回分の `lastRanking` / `tributeBoostPlayerId` を更新する。階級判定・交換プラン算出の純粋関数は `server/game/classRules.js` に分離。詳細は後述の「階級制・都落ち（連続対戦オプション）」を参照。
+- `Room.classRule` / `Room.miyakoOchi`: 連続対戦オプション（階級制・都落ち）のオン/オフ。`setOptions()` でオーナーのみ・非対戦中のみ変更可。`Room.lastRanking`（直前ゲームの順位）を保持し、`startGame()` で前回結果から階級・カード交換プランを組み立てて `Game` に渡す（都落ちは `Game` の `miyakoOchi` オプションとして渡し、対戦中に判定する）。`gameEnd` イベント購読側（`server/index.js#wireGame`）が `Room.recordGameResult(ranking)` を呼び、次回分の `lastRanking` を更新する。階級判定・交換プラン算出の純粋関数は `server/game/classRules.js` に分離。詳細は後述の「階級制・都落ち（連続対戦オプション）」を参照。
 
-- コンピューターの席: `Room.players` のエントリに `isBot: true` を持たせ、ソケットを持たない（`broadcastGame` は `socketId` のない席に送らない）。オーナー（人）だけが非対戦中に追加・削除でき、最大7人に数える。満員のルームに人が参加しようとしたときは、非対戦中ならコンピューターが1つ席を譲る（`addPlayer`）。コンピューターはオーナーにならず（`transferOwnerIfNeeded` は人だけから選ぶ）、人が1人もいなくなったルームは空として片付ける（`isEmpty`）。
+- コンピューターの席: `Room.players` のエントリに `isBot: true` を持たせ、ソケットを持たない（`broadcastGame` は `socketId` のない席に送らない）。オーナー（人）だけが非対戦中に追加・削除でき、最大8人に数える。満員のルームに人が参加しようとしたときは、非対戦中ならコンピューターがすぐ1つ席を譲り、対戦中なら次の対戦の前に譲る（`addPlayer` / `trimSeats`）。人だけで8人いるときは満員。アイコンは写真を持たず、画面側（`main.js#botAvatarSvg`）で色違いのロボットの顔を描く。コンピューターはオーナーにならず（`transferOwnerIfNeeded` は人だけから選ぶ）、人が1人もいなくなったルームは空として片付ける（`isEmpty`）。
 
 ### `server/game/bot.js`
 コンピューターの手を選ぶだけのモジュール。`Game` の状態を読み、手を返す（状態は書き換えない）。打つのは `Game#runBotStep`。
@@ -77,7 +79,7 @@ server/game/Game.js    … 1ゲームの状態機械（手札・場・革命・�
 
 ### `public/fx.js`
 - 特殊効果（革命・8切り・Jバック・縛り・Qボンバー・7わたし・10捨て・スペ3・上がり・反則負け）の演出を担当する。`main.js` より先に読み込まれ、`renderGame` から呼ばれる。
-- `game:state` の `effects`（[SOCKET_API.md](SOCKET_API.md) の Effect）を seq で差分検出し、新しいものだけをキューに積んで1つずつカットイン表示する。カットインには起こした人のアイコンと名前を大きく出し、さらに数秒間そのプレイヤーの席に効果名のタグと光る枠を付け、画面上部に直近3件の履歴を残す（「誰が何をしたか」を後から見ても分かるようにするため）。
+- `game:state` の `effects`（[SOCKET_API.md](SOCKET_API.md) の Effect）を seq で差分検出し、新しいものだけをキューに積んで1つずつカットイン表示する。捨て札が燃えている間（`fxBusyMs()` が0より大きい間）は、次のカットイン・席の演出・場に新しく出たカードの描画・確認の画面を出さず、燃え終わってから出す（演出が重ならないように）。サーバー側もコンピューターは燃え終わるまで次の手を待つ（`Game#_effectExtraDelay`）。カットインには起こした人のアイコンと名前を大きく出し、さらに数秒間そのプレイヤーの席に効果名のタグと光る枠を付け、画面上部に直近3件の履歴を残す（「誰が何をしたか」を後から見ても分かるようにするため）。
 - 演出は CSS アニメーションと canvas のパーティクル、出したカードが手札や席から場へ飛ぶ動き（Web Animations API）で作る。絵文字は使わない。`prefers-reduced-motion` の端末と、手札横の「演出」ボタンでオフにした端末（`localStorage` の `daifugo_fx=off`）では、カットインと揺れを省いて文字の表示だけにする。
 - パス・時間切れ・離脱・7わたし・カード交換・10捨て・Qボンバーの捨て札・場の流れは、カットインではなく席と場の上の小さな演出にする（`fxPlayActions`）。席にスタンプを出し、受け渡しはカードが席から席へ飛び、捨て札は場の上にしばらく並べて「◯◯が2枚捨てた」と名前を出してから約3秒かけて燃え（全員が気付けるよう長めにしている。時間は `fx.js` の `FX_BURN_HOLD_MS` / `FX_BURN_MS`）、流れた場は横へ掃けて「場が流れた」と出る。枚数は -N / +N で示す。演出が有効な端末では、画面上部の文字ログ（`#log-popup`）は出さない。
 - 場のカードの下には、最後に出した人のアイコンと名前の札（`#field-owner`）を出す。
@@ -168,15 +170,19 @@ server/game/Game.js    … 1ゲームの状態機械（手札・場・革命・�
 
 ### 階級制・都落ち（連続対戦オプション）
 
-`Room.classRule` / `Room.miyakoOchi` がオンのとき、`Room.startGame` は前回の `lastRanking`（順位）から `server/game/classRules.js#assignClasses` で階級（`daifugo`/`fugo`/`heimin`/`hinmin`/`daihinmin`）を算出し、`buildExchangePlan` でカード交換プラン（誰が誰へ何枚献上し、何枚下賜するか）を組み立てて `new Game(roster, { exchangePlan, enteredClasses, firstPlayerId })` に渡す。直前ゲームと参加メンバーの集合が完全一致しない場合は交換なしで通常開始する（`Room.startGame` 内でチェック）。
+`Room.classRule` がオンで前回の結果（`lastRanking`）があるとき、`Room.startGame` は `server/game/classRules.js#assignClassesForRoster` で今回の階級（`daifugo`/`fugo`/`heimin`/`hinmin`/`daihinmin`）を決める。前回から続けて参加する人だけで順位を詰め直し（大富豪が抜けたら前回2位が大富豪、など）、新しく入った人は平民。階級の数は今回の人数で決まり（富豪・貧民は4人以上）、続けて参加する人が2人未満なら全員平民。`buildExchangePlan` でカード交換プラン（誰が誰へ何枚献上し、何枚下賜するか）を組み立てて `new Game(roster, { exchangePlan, enteredClasses, miyakoOchi })` に渡す。
 
-`Game` 側の処理（`_deal()` の直後、通常のターン開始より前に割り込む）:
+`Game` 側の処理（`_deal()` の直後、通常のターン開始より前に割り込む。`_startExchange`）:
 
-1. `_applyForcedTributes`: 貧民/大貧民の最強カードを`tributeCount`枚、強制的に富豪/大富豪の手札へ移動（選択の余地なし）。
-2. 富豪・大富豪が下賜する`returnCount`枚を選ぶための `pendingAction`（`type: 'classExchange'`）を`exchangeQueue`から1件ずつ取り出してセット。既存の `pendingQueue`（Qボンバー等）と同じ「1件ずつ解決してから次へ」というパターンを踏襲している（`_advanceExchangeQueue`）。この間、`playCards` / `pass` は既存の `pendingAction` ガードでブロックされる。
-3. `resolveClassExchange(playerId, cardIds)` で下賜カードを確定 → キューが空になったら `_beginPlay(firstPlayerId)` で通常のターン進行を開始する（`firstPlayerId` は前回の大貧民。階級制でなければ通常どおり♠3所持者が先手）。
+1. 献上する側（貧民・大貧民）に、渡すことになる最強カードを見せて確認を取る（`_requestConfirm`、`myConfirm.kind = 'tributeGive'`）。全員OKしたら `_applyForcedTributes` で富豪/大富豪の手札へ移す（どのカードかは選べない）。受け取ったカードは `exchangeReceived` に覚えておき、返すカードを選ぶ本人にだけ見せる。
+2. 富豪・大富豪が下賜する`returnCount`枚を選ぶための `pendingAction`（`type: 'classExchange'`）を`exchangeQueue`から1件ずつ取り出してセット（`_advanceExchangeQueue`）。この間、`playCards` / `pass` は `pendingAction` ガードでブロックされる。
+3. `resolveClassExchange(playerId, cardIds)` で下賜カードを確定 → キューが空になったら、返されたカードを貧民・大貧民に確認してもらい（`returnReceive`）、全員OKしたら `_beginPlay(null)` で通常のターン進行を開始する。先手は階級制でも♠3を持っている人。
 
-**都落ち**: 前回`daifugo`だったプレイヤーが今回`daihinmin`（最下位）になった場合、`Room.recordGameResult`（`gameEnd` 時に `server/index.js#wireGame` から呼ばれる）が `tributeBoostPlayerId` にそのプレイヤーIDをセットする。次回の交換プラン算出時、そのプレイヤーが献上する側（`daihinmin`）に該当すれば献上枚数が2枚→3枚に増える（下賜は常に2枚のまま、富豪⇔貧民間には影響しない）。
+**都落ち**: `miyakoOchi` が有効なゲームで、前回の大富豪より先に誰かが1位で上がった瞬間（`_finishPlayer` / `_checkZeroHandAgariForAll` → `_checkMiyakoOchi`）、前回の大富豪は `_faultFinish(id, 'miyakoOchi', { toBottom: true })` で手札を捨てて最下位になる（status `'miyakoOchi'`）。先に反則負け・離脱で下から埋まっていた人は1つずつ繰り上がる。大富豪が1位（同着を含む）なら起きない。
+
+### 確認待ち（7わたし・Qボンバー・カード交換）
+
+カードを渡される・捨てる人に、何が動いたかを見せてOKを押してもらってから先へ進める仕組み（`Game#_requestConfirm(entries, next)`）。`pendingConfirm = { waitingFor, notices, deadline, next }` を持ち、全員の `ackConfirm`（`game:confirm`）がそろうか30秒たつと `next()` を呼ぶ。この間 `playCards` / `pass` / 時間切れ処理は止まる。対象は 7わたしで渡された人（`sevenReceive`）、Qボンバーで捨てた人（ボンバーを出した本人以外、`qbomber`）、カード交換の献上する人（`tributeGive`）と返された人（`returnReceive`）。コンピューター・自動プレイ中・切断中の人は `_scheduleAutoConfirm` で少し待って自動でOKする。先読み用のコピー（`sim`）では確認を待たずにすぐ `next()` へ進む。抜けた人の確認はOK扱い。
 
 `Game.enteredClasses`（`Map<playerId, class>`）はこのゲーム開始時点の階級で、`getPublicState` では各プレイヤーの `class` として公開する（都落ち判定・UIバッジ表示用）。
 

@@ -2,7 +2,7 @@
 
 クライアント⇔サーバー間はすべて Socket.IO のイベントで通信する（REST APIは存在しない）。実装は [`server/index.js`](../server/index.js) と [`public/main.js`](../public/main.js)。
 
-サーバーは各接続の `socket.data.roomCode` / `socket.data.playerId` に現在の所属ルームとプレイヤーIDを紐づけており、`room:create` / `room:join` / `room:rejoin` のいずれかを送るまでは他のイベントは実質何もしない（ルーム・プレイヤーが特定できないため）。
+サーバーは各接続の `socket.data.roomCode` / `socket.data.playerId` に現在の所属ルームとプレイヤーIDを紐づけており、`room:join` / `room:rejoin` のいずれかを送るまでは他のイベントは実質何もしない（ルーム・プレイヤーが特定できないため）。
 
 ## クライアント → サーバー
 
@@ -10,14 +10,14 @@
 
 | イベント | ペイロード | 説明 |
 |---|---|---|
-| `room:create` | `{ name: string, roomCode?: string, avatar?: Avatar \| null }` | 新規ルームを作成し、自分がオーナーとして参加する。`roomCode` を指定するとそのIDでルームを作成（大文字に正規化、20文字以内、重複時は`error`）。省略時はランダムな6文字コードを自動生成 |
-| `room:join` | `{ roomCode: string, name: string, avatar?: Avatar \| null }` | 既存ルームに参加する。対戦中（`ended`でない）のルームには参加不可 |
+| `room:join` | `{ name: string, avatar?: Avatar \| null }` | ルームに入る。ルームは1つだけ（コード `MAIN`）なのでIDは不要（送られても無視する）。最初に入った人がオーナー。対戦中に入った人はその対戦を観戦し、次の対戦から加わる（`LobbyState.players[].waiting`）。人が8人いるときは満員で `error` |
+| `room:create` | `room:join` と同じ | 古い画面からの接続用に残している別名。新しくルームは作らず、`room:join` と同じく1つのルームに入る |
 | `room:rejoin` | `{ roomCode: string, playerId: string }` | 切断・リロード後の復帰。`localStorage` に保存したセッションから自動送信される |
 | `room:start` | なし | ゲーム開始（オーナーのみ、2人以上必要）。結果画面からの「もう一度プレイ」もこのイベントを再送する |
 | `room:leave` | なし | ルーム退出。対戦中なら `voluntaryLeave` 扱いで即座に最下位確定 |
 | `player:avatar` | `{ avatar: Avatar \| null }` | 自分のアイコン（プリセット写真＋パン・ズーム）を変更する。ロビー・対戦中いつでも送信可能。サーバーは値を正規化して `room:state` を再送するのみで、ゲームロジックには一切関与しない |
 | `room:options` | `{ classRule?: boolean, miyakoOchi?: boolean }` | 連続対戦オプション（階級制・都落ち）のオン/オフ。オーナーのみ・非対戦中のみ有効（`error`で拒否）。`classRule` をオフにすると `miyakoOchi` も自動でオフになる |
-| `room:addBot` | なし | コンピューター（CPU）の席を1つ追加する。オーナーのみ・非対戦中のみ・7人未満のときのみ有効（`error`で拒否）。名前は `CPU1`, `CPU2`… |
+| `room:addBot` | なし | コンピューター（CPU）の席を1つ追加する。オーナーのみ・非対戦中のみ・8人未満のときのみ有効（`error`で拒否）。名前は `CPU1`, `CPU2`… |
 | `room:removeBot` | `{ playerId: string }` | コンピューターの席を外す。オーナーのみ・非対戦中のみ有効 |
 
 ### ゲーム系
@@ -30,6 +30,7 @@
 | `game:sevenGive` | `{ allocation: { cardId: string, toPlayerId: string }[] }` | 7わたしで渡すカードと相手の組み合わせ |
 | `game:tenDiscard` | `{ cardIds: string[] }` | 10捨てで自分の手札から捨てるカード |
 | `game:classExchange` | `{ cardIds: string[] }` | 階級制のカード交換で、大富豪/富豪が大貧民/貧民へ返す（下賜する）カード |
+| `game:confirm` | なし | 自分宛ての確認（`myConfirm`）にOKする。7わたしで渡された人・Qボンバーで捨てた人・カード交換で献上する人／返された人が送る |
 | `game:forfeit` | なし | ゲーム棄権（対戦中に即座に最下位確定。ルームからは退出しない） |
 
 `game:play` / `game:pass` / `game:qbomber` / `game:sevenGive` / `game:tenDiscard` / `game:classExchange` はいずれも失敗時に `error` イベントで理由を返す（同期的な戻り値はない）。`game:play` のみ、階段のジョーカー割り当てが曖昧な場合は `error` の代わりに `game:needsChoice` を返す。
@@ -38,7 +39,8 @@
 
 | イベント | ペイロード | 説明 |
 |---|---|---|
-| `joined` | `{ playerId, roomCode, name }` | `room:create` / `room:join` / `room:rejoin` 成功時に本人だけに送られる |
+| `joined` | `{ playerId, roomCode, name }` | `room:join` / `room:rejoin` 成功時に本人だけに送られる |
+| `session:expired` | なし | `room:rejoin` で前の席が見つからなかった（サーバーの再起動など）。画面はセッションを消してホームに戻る |
 | `room:state` | `LobbyState`（下記） | ルーム内の全員に送信。参加/退出/ゲーム開始/終了のたびに再送 |
 | `game:state` | `PublicGameState`（下記） | ゲーム中の全プレイヤーに**個別**送信（`myHand` が本人のものだけになるため） |
 | `game:needsChoice` | `{ choiceType: 'stairsJokerExtend', suit, options, cardIds }` | 階段のジョーカー役割を選ばせるモーダル表示用 |
@@ -63,9 +65,9 @@
   ownerId: string | null,
   started: boolean,   // ゲーム中か
   gameOver: boolean,  // ゲームが終了し結果画面を出すべきか
-  players: { id, name, connected, isOwner, avatar: Avatar | null, isBot: boolean }[], // isBot: コンピューターの席
+  players: { id, name, connected, isOwner, avatar: Avatar | null, isBot: boolean, waiting: boolean }[], // isBot: コンピューターの席。waiting: 対戦中に入って次の対戦を待っている人
   minPlayers: 2,
-  maxPlayers: 7,
+  maxPlayers: 8,
   classRule: boolean,   // 階級制オプションのオン/オフ
   miyakoOchi: boolean,  // 都落ちオプションのオン/オフ（classRuleがfalseなら常にfalse）
 }
@@ -87,7 +89,7 @@
 ```ts
 {
   players: {
-    id, name, handCount, status,      // 'active'|'finished'|'foul'|'left'
+    id, name, handCount, status,      // 'active'|'finished'|'foul'|'left'|'miyakoOchi'（都落ち）
     rank: number | null, connected, autoMode, isBot, isCurrentTurn, // isBot: コンピューターの席。autoMode: 切断して自動プレイ中の人
     class: 'daifugo'|'fugo'|'heimin'|'hinmin'|'daihinmin' | null, // 階級制が有効なゲームでのみ設定。このゲーム開始時点の階級で、ゲーム中は変化しない
   }[],
@@ -99,6 +101,9 @@
   currentPlayerId: string,
   turnDeadline: number | null,    // Date.now() 基準のUnixミリ秒
   pendingAction: PendingAction | null,
+  confirm: { waitingFor: string[], deadline: number } | null, // 確認待ち（誰のOKを待っているか）。全員に見える
+  myConfirm: ConfirmNotice | null, // 自分宛ての確認の中身（本人だけ）
+  exchangeReceived: Card[] | null, // カード交換で返すカードを選んでいる本人にだけ、献上で受け取ったカード
   myHand: Card[],                 // 自分の手札のみ。他人の手札は handCount しか見えない
   log: { message: string, at: number }[],  // 直近30件。7わたし・カード交換のログは当事者以外には「◯枚」表記に差し替えられる（件数は全員同じ）
   effects: Effect[],              // 直近24件の演出イベント（特殊効果と、パス・受け渡し・捨て札などの行動。「誰が何をしたか」の表示用）
@@ -114,7 +119,7 @@
 {
   seq: number,        // ゲーム内で単調増加する通し番号。クライアントは前回見た seq より大きいものだけ演出する
   type: 'revolution'|'revolutionReturn'|'eightCut'|'jback'|'shibari'|'qbomber'
-      | 'sevenGive'|'tenDiscard'|'spade3'|'agari'|'foul'
+      | 'sevenGive'|'tenDiscard'|'spade3'|'agari'|'foul'|'miyakoOchi'
       // 以下は席と場の上の小さな演出（カットインは出さない）
       | 'pass'|'flow'|'give'|'exchange'|'discard'|'bomb'|'timeout'|'leave',
   playerId: string,   // 効果を起こしたプレイヤー（flow は次に出す人）
@@ -124,7 +129,7 @@
   active?: boolean,   // jback: Jバックが始まったか（false は終了）
   suits?: string[],   // shibari: 縛られたスート
   count?: number,     // qbomber: 指定した数字の数 / sevenGive・tenDiscard: 枚数
-  rank?: number,      // agari / foul / leave: 順位
+  rank?: number,      // agari / foul / leave / miyakoOchi: 順位
   toPlayerId?: string, // give / exchange: 受け取った人
   kind?: 'tribute'|'return', // exchange: 献上か返却か
   cards?: Card[],     // give / exchange: 当事者2人にだけ入る。discard（10捨て）: 全員に入る
@@ -151,6 +156,21 @@
 ```
 
 `pendingAction` がセットされている間、`playCards` / `pass` は常に拒否される（特殊効果の解決が最優先）。
+
+### ConfirmNotice（`myConfirm`）
+
+```ts
+// 7わたしで渡された（渡された人）
+{ kind: 'sevenReceive', fromPlayerId: string, cards: Card[] }
+// Qボンバーで捨てた（ボンバーを出した本人以外で、手札を捨てた人）。finished: 捨てて手札が0枚になり上がった
+{ kind: 'qbomber', fromPlayerId: string, numbers: number[], cards: Card[], finished: boolean }
+// カード交換で献上する（貧民・大貧民）。OKしてから実際に渡る
+{ kind: 'tributeGive', toPlayerId: string, myClass: string, toClass: string, cards: Card[] }
+// カード交換で返された（貧民・大貧民）。OKのあと対戦が始まる
+{ kind: 'returnReceive', fromPlayerId: string, fromClass: string, cards: Card[] }
+```
+
+`confirm` がある間も `playCards` / `pass` は拒否される。全員がOK（`game:confirm`）するか、30秒たつと次へ進む。コンピューター・自動プレイ中・切断中の人は少し待って自動でOKする。
 
 ## 典型的なやり取りの例
 
@@ -179,7 +199,11 @@ server → game:state（pendingAction が null に戻り、全員の該当ラン
 **階級制でのカード交換（「もう一度プレイ」直後）**
 ```
 client(オーナー) → room:start
-server → game:state（大貧民/貧民からの献上は済んだ状態で、pendingAction: { type:'classExchange', by: 大富豪, targetId: 大貧民, count:2 }）
+server → game:state（confirm: 大貧民・貧民。本人には myConfirm: { kind:'tributeGive', cards: 渡すカード }）
+client(大貧民・貧民) → game:confirm               // 「渡す」を押す。全員押すと献上される
+server → game:state（pendingAction: { type:'classExchange', by: 大富豪, targetId: 大貧民, count:2 }、大富豪には exchangeReceived）
 client(大富豪) → game:classExchange { cardIds: ["S3","H3"] }
-server → game:state（富豪⇔貧民の交換があれば続けて pendingAction がセットされる。すべて解決すると pendingAction は null に戻り、通常のターン進行が始まる）
+server → game:state（富豪⇔貧民の交換があれば続けて pendingAction がセットされる）
+server → game:state（confirm: 返された大貧民・貧民。本人には myConfirm: { kind:'returnReceive' }）
+client(大貧民・貧民) → game:confirm               // 全員OKすると、♠3を持っている人の番で対戦が始まる
 ```

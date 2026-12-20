@@ -162,12 +162,72 @@ function saveAvatarLocal(avatar) {
 function avatarForPlayer(playerId) {
   if (playerId === myPlayerId) return myAvatar;
   const p = latestLobby && latestLobby.players.find((x) => x.id === playerId);
+  if (p && p.isBot) return botAvatarFor(p);
+  if (!p && latestGame) {
+    // ロビーから外れたコンピューター（対戦後に席を譲った等）も、対戦中の表示はコンピューターの顔にする
+    const gp = latestGame.players.find((x) => x.id === playerId);
+    if (gp && gp.isBot) return botAvatarFor(gp);
+  }
   return p ? p.avatar : null;
 }
+
+// ---------- コンピューターのアイコン ----------
+// 写真の代わりに、コンピューターごとに色の違うロボットの顔を SVG で描く（外部の画像は使わない）
+const BOT_PALETTES = [
+  { a: '#4fd1ff', b: '#3a3dff', eye: '#b8f4ff' },
+  { a: '#ff7ab6', b: '#8b2cff', eye: '#ffe0f0' },
+  { a: '#ffcf4a', b: '#ff6a3d', eye: '#fff6d6' },
+  { a: '#5ef2b0', b: '#0f8b8d', eye: '#dcfff2' },
+  { a: '#b28cff', b: '#3b1f8f', eye: '#efe6ff' },
+  { a: '#ff8f6b', b: '#c0264b', eye: '#ffe7dc' },
+  { a: '#9fe870', b: '#2d7d32', eye: '#f0ffe0' },
+  { a: '#7fb2ff', b: '#1b3a8a', eye: '#e3eeff' },
+];
+
+function botAvatarFor(p) {
+  const m = /(\d+)$/.exec(p.name || '');
+  const index = m ? (Number(m[1]) - 1) % BOT_PALETTES.length : stringToHue(p.id || '') % BOT_PALETTES.length;
+  return { bot: true, index: Math.max(0, index) };
+}
+
+function botAvatarSvg(index, uid) {
+  const c = BOT_PALETTES[index % BOT_PALETTES.length];
+  const g = `bg${uid}`;
+  const h = `hd${uid}`;
+  const v = `vs${uid}`;
+  return `<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+<defs>
+<linearGradient id="${g}" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="${c.a}"/><stop offset="1" stop-color="${c.b}"/></linearGradient>
+<linearGradient id="${h}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#c9d3e6"/></linearGradient>
+<linearGradient id="${v}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1b2140"/><stop offset="1" stop-color="#0a0d1f"/></linearGradient>
+</defs>
+<rect width="64" height="64" fill="url(#${g})"/>
+<circle cx="50" cy="12" r="14" fill="#ffffff" opacity="0.14"/>
+<line x1="32" y1="10" x2="32" y2="17" stroke="#eef2fa" stroke-width="2.4" stroke-linecap="round"/>
+<circle cx="32" cy="9" r="3.2" fill="${c.eye}"/>
+<rect x="11" y="27" width="4" height="12" rx="2" fill="#dfe6f3"/>
+<rect x="49" y="27" width="4" height="12" rx="2" fill="#dfe6f3"/>
+<rect x="14" y="17" width="36" height="32" rx="11" fill="url(#${h})"/>
+<rect x="18.5" y="23" width="27" height="15" rx="7.5" fill="url(#${v})"/>
+<rect x="23" y="27.5" width="6" height="6" rx="3" fill="${c.eye}"/>
+<rect x="35" y="27.5" width="6" height="6" rx="3" fill="${c.eye}"/>
+<rect x="26" y="42" width="12" height="2.6" rx="1.3" fill="#9aa6bd"/>
+<path d="M14 58 Q32 48 50 58 L50 64 L14 64 Z" fill="#ffffff" opacity="0.22"/>
+</svg>`;
+}
+let botAvatarUid = 0;
 
 // 円形の .avatar 要素に、写真アイコン or イニシャルのフォールバックを描画する
 function applyAvatarVisual(container, avatar, name, colorKey) {
   container.innerHTML = '';
+  container.classList.remove('avatar-bot');
+  if (avatar && avatar.bot) {
+    container.style.background = 'none';
+    container.classList.add('avatar-bot');
+    botAvatarUid += 1;
+    container.innerHTML = botAvatarSvg(avatar.index || 0, botAvatarUid);
+    return;
+  }
   const src = avatarImageSrc(avatar);
   if (src) {
     container.style.background = 'none';
@@ -214,6 +274,7 @@ socket.on('room:state', (state) => {
     showScreen('home');
     return;
   }
+  // 対戦中に入った人も、ゲーム画面で観戦しながら次の対戦を待つ
   if (state.started || state.gameOver) {
     showScreen('game');
     if (latestGame) renderTop(latestGame); // アイコン変更をゲーム画面にも即反映
@@ -231,6 +292,12 @@ socket.on('game:state', (state) => {
 
 socket.on('error', ({ message }) => showToast(message));
 
+// 前の接続の席が残っていなかった（サーバーの再起動など）。ホームに戻って入り直してもらう
+socket.on('session:expired', () => {
+  clearSession();
+  showScreen('home');
+});
+
 socket.on('game:needsChoice', ({ choiceType, suit, options, cardIds }) => {
   if (choiceType === 'stairsJokerExtend') {
     pendingStairsPlay = { cardIds, suit, options };
@@ -240,22 +307,22 @@ socket.on('game:needsChoice', ({ choiceType, suit, options, cardIds }) => {
 
 // ---------- ホーム画面 ----------
 
-$('#btn-create-room').addEventListener('click', () => {
+// ルームは1つだけなので、名前を入れて「参加する」を押すだけ
+function joinRoom() {
   const name = $('#input-name').value.trim();
-  const roomCode = $('#input-create-roomcode').value.trim();
   if (!name) return showToast('名前を入力してください');
+  try { localStorage.setItem('daifugo_name', name); } catch { /* noop */ }
   autoEnterFullscreen();
-  socket.emit('room:create', { name, roomCode, avatar: myAvatar });
+  socket.emit('room:join', { name, avatar: myAvatar });
+}
+$('#btn-join-room').addEventListener('click', joinRoom);
+$('#input-name').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.isComposing) joinRoom();
 });
-
-$('#btn-join-room').addEventListener('click', () => {
-  const name = $('#input-name').value.trim();
-  const roomCode = $('#input-roomcode').value.trim().toUpperCase();
-  if (!name) return showToast('名前を入力してください');
-  if (!roomCode) return showToast('ルームIDを入力してください');
-  autoEnterFullscreen();
-  socket.emit('room:join', { roomCode, name, avatar: myAvatar });
-});
+try {
+  const savedName = localStorage.getItem('daifugo_name');
+  if (savedName) $('#input-name').value = savedName;
+} catch { /* noop */ }
 
 function renderHomeAvatarPreview() {
   applyAvatarVisual($('#home-avatar-preview'), myAvatar, $('#input-name').value || myName, 'home-preview');
@@ -421,7 +488,6 @@ $('#btn-avatar-clear').addEventListener('click', () => {
 // ---------- ロビー画面 ----------
 
 function renderLobby(state) {
-  $('#lobby-room-code').textContent = state.roomCode;
   applyAvatarVisual($('#lobby-avatar-preview'), myAvatar, myName, myPlayerId);
   const list = $('#lobby-players');
   list.innerHTML = '';
@@ -429,11 +495,12 @@ function renderLobby(state) {
     const li = el('li');
     if (!p.connected) li.classList.add('disconnected');
     const avatar = el('div', 'avatar');
-    applyAvatarVisual(avatar, p.avatar, p.name, p.id);
+    applyAvatarVisual(avatar, p.isBot ? botAvatarFor(p) : p.avatar, p.name, p.id);
     const dot = el('span', 'dot');
     const crown = el('span', 'crown', p.isOwner ? '👑' : '');
     const name = el('span', 'name', p.name + (p.id === myPlayerId ? '（あなた）' : ''));
     li.append(avatar, dot, crown, name);
+    if (p.waiting) li.append(el('span', 'waiting-tag', '次の対戦から'));
     if (p.isBot) {
       li.classList.add('bot');
       li.append(el('span', 'bot-tag', 'コンピューター'));
@@ -493,14 +560,6 @@ $('#btn-leave-room').addEventListener('click', () => {
   clearSession();
   showScreen('home');
 });
-$('#btn-copy-code').addEventListener('click', async () => {
-  try {
-    await navigator.clipboard.writeText($('#lobby-room-code').textContent);
-    showToast('コピーしました');
-  } catch {
-    showToast($('#lobby-room-code').textContent);
-  }
-});
 
 // ---------- ゲーム画面 ----------
 
@@ -544,14 +603,114 @@ function renderGame(state) {
   renderLog(state);
   renderHand(state);
   renderPendingModals(state);
+  renderConfirm(state);
+  renderSpectator(state);
   renderResult(state);
   if (pendingStairsPlay && (state.currentPlayerId !== myPlayerId || state.pendingAction)) {
     pendingStairsPlay = null;
   }
   renderStairsJokerModal();
-  fxPlayNext();
+  // 捨て札が燃える演出は、次の演出より先に始めて「燃え終わるまで次を待つ」目印を立てる（fx.js）
   fxPlayActions();
+  fxPlayNext();
 }
+
+// ---------- 観戦（対戦中に入った人） ----------
+
+function amInGame(state) {
+  return !!(state && state.players.some((p) => p.id === myPlayerId));
+}
+
+function renderSpectator(state) {
+  const spectating = !amInGame(state) && !state.ended;
+  $('#spectator-banner').classList.toggle('hidden', !spectating);
+  $('.game-bottom').classList.toggle('spectating', spectating);
+}
+
+// ---------- 確認（7わたし・Qボンバー・カード交換で、渡される／捨てる人がOKを押す） ----------
+
+let confirmSentKey = null; // OKを送った確認（サーバーの返事が来るまで出し直さない）
+let confirmRetryTimer = null;
+
+function confirmKey(notice, state) {
+  if (!notice) return null;
+  return `${notice.kind}|${(notice.cards || []).map((c) => c.id).join(',')}|${state.confirm ? state.confirm.deadline : ''}`;
+}
+
+function cardsText(cards) {
+  return (cards || []).map((c) => cardLabel(c)).join('・');
+}
+
+function playerNameOf(state, id) {
+  const p = state.players.find((x) => x.id === id);
+  return p ? p.name : '';
+}
+
+function confirmContent(state, n) {
+  const from = n.fromPlayerId ? playerNameOf(state, n.fromPlayerId) : '';
+  const cls = (c) => CLASS_LABEL[c] || '平民';
+  switch (n.kind) {
+    case 'sevenReceive':
+      return { title: '7わたし', who: n.fromPlayerId, text: `${from}さんから ${cardsText(n.cards)} を渡されました。`, button: 'OK' };
+    case 'qbomber': {
+      const nums = (n.numbers || []).map((r) => RANK_LABEL[r] || r).join('・');
+      const text = `${from}さんのQボンバー（${nums}）で、${cardsText(n.cards)} を捨てました。` + (n.finished ? '手札がなくなったので上がりです。' : '');
+      return { title: 'Qボンバー', who: n.fromPlayerId, text, button: 'OK' };
+    }
+    case 'tributeGive': {
+      const to = playerNameOf(state, n.toPlayerId);
+      return { title: 'カード交換', who: n.toPlayerId, text: `${cls(n.myClass)}なので、このカードを ${to}さん（${cls(n.toClass)}）へ渡します。`, button: '渡す' };
+    }
+    case 'returnReceive':
+      return { title: 'カード交換', who: n.fromPlayerId, text: `${from}さん（${cls(n.fromClass)}）から ${cardsText(n.cards)} を受け取りました。`, button: 'OK' };
+    default:
+      return { title: '確認', who: null, text: '', button: 'OK' };
+  }
+}
+
+function renderConfirm(state) {
+  const modal = $('#modal-confirm');
+  const notice = state.myConfirm;
+  clearTimeout(confirmRetryTimer);
+  const key = confirmKey(notice, state);
+  if (!notice || state.ended || key === confirmSentKey) {
+    modal.classList.add('hidden');
+    if (!notice) confirmSentKey = null;
+    return;
+  }
+  // 捨て札が燃えている間は出さず、燃え終わってから出す
+  const busy = fxBusyMs();
+  if (busy > 0) {
+    modal.classList.add('hidden');
+    confirmRetryTimer = setTimeout(() => { if (latestGame) renderConfirm(latestGame); }, busy + 60);
+    return;
+  }
+  const c = confirmContent(state, notice);
+  $('#confirm-title').textContent = c.title;
+  $('#confirm-text').textContent = c.text;
+  const face = $('#confirm-avatar');
+  if (c.who) {
+    face.classList.remove('hidden');
+    applyAvatarVisual(face, avatarForPlayer(c.who), playerNameOf(state, c.who), c.who);
+  } else {
+    face.classList.add('hidden');
+  }
+  const wrap = $('#confirm-cards');
+  wrap.innerHTML = '';
+  for (const card of notice.cards || []) wrap.appendChild(renderCardEl(card, { small: true }));
+  $('#confirm-sub').textContent = 'しばらく押さないと自動で進みます';
+  const btn = $('#btn-confirm-ok');
+  btn.textContent = c.button;
+  btn.dataset.key = key;
+  if (modal.classList.contains('hidden')) vibrate(25);
+  modal.classList.remove('hidden');
+}
+
+$('#btn-confirm-ok').addEventListener('click', () => {
+  confirmSentKey = $('#btn-confirm-ok').dataset.key || null;
+  $('#modal-confirm').classList.add('hidden');
+  socket.emit('game:confirm');
+});
 
 // ---------- 階段ジョーカー役割選択 モーダル ----------
 
@@ -587,15 +746,19 @@ function renderStairsJokerModal() {
 }
 
 const RANK_MEDAL = { 1: '🥇', 2: '🥈', 3: '🥉' };
+const STATUS_LABEL = { foul: '反則負け', left: '離脱', miyakoOchi: '都落ち' };
 
 function renderTop(state) {
   const top = $('#game-top');
   top.innerHTML = '';
+  // 7人・8人のときは席を小さくして、スマホの横幅に収める
+  top.classList.toggle('many', state.players.length >= 7);
+  top.classList.toggle('crowded', state.players.length >= 8);
   for (const p of state.players) {
     const chip = el('div', 'player-chip');
     if (p.isCurrentTurn) chip.classList.add('turn');
     if (p.status === 'finished') chip.classList.add('finished');
-    if (p.status === 'foul' || p.status === 'left') chip.classList.add('gone');
+    if (p.status === 'foul' || p.status === 'left' || p.status === 'miyakoOchi') chip.classList.add('gone');
     if (p.id === myPlayerId && p.status === 'active') {
       chip.classList.add('me-tappable');
       chip.addEventListener('click', () => {
@@ -628,7 +791,7 @@ function renderTop(state) {
       avatarWrap.appendChild(editBtn);
     }
     const name = el('div', 'pname', p.name + (p.id === myPlayerId ? '（あなた）' : '') + (p.autoMode && !p.isBot ? ' 🤖' : '') + (!p.connected ? ' 📶' : ''));
-    const count = el('div', 'pcount', p.status === 'active' ? `${p.handCount}枚` : (p.status === 'finished' ? '上がり' : p.status === 'foul' ? '反則負け' : '離脱'));
+    const count = el('div', 'pcount', p.status === 'active' ? `${p.handCount}枚` : (p.status === 'finished' ? '上がり' : STATUS_LABEL[p.status] || '離脱'));
     chip.append(avatarWrap, name, count);
     fxDecorateChip(chip, p.id); // 直前に特殊効果を出した人に、効果名のタグと光る枠を付ける
     top.appendChild(chip);
@@ -655,6 +818,16 @@ function isMyPanelAction(state) {
 
 function renderSpecialBanner(state) {
   const banner = $('#special-banner');
+  if (state.confirm && !state.ended) {
+    const waiting = state.confirm.waitingFor.filter((id) => id !== myPlayerId).map((id) => playerNameOf(state, id)).filter(Boolean);
+    if (waiting.length > 0 || !state.myConfirm) {
+      banner.textContent = waiting.length > 0 ? `${waiting.join('さん・')}さんの確認待ち...` : '確認待ち...';
+      banner.classList.remove('hidden');
+    } else {
+      banner.classList.add('hidden');
+    }
+    return;
+  }
   // 自分が操作する側のときは、中央のパネル自体に説明が出るのでバナーは出さない
   if (!state.pendingAction || isMyPanelAction(state)) {
     banner.classList.add('hidden');
@@ -686,7 +859,16 @@ function renderSpecialBanner(state) {
   banner.classList.remove('hidden');
 }
 
+let fieldRetryTimer = null;
+
 function renderField(state, freshEffects) {
+  // 捨て札が燃えている間は、場に新しく出たカードの演出を重ねず、燃え終わってから描く
+  const busy = fxBusyMs();
+  if (busy > 0) {
+    clearTimeout(fieldRetryTimer);
+    fieldRetryTimer = setTimeout(() => { if (latestGame) renderField(latestGame, []); }, busy + 40);
+    return;
+  }
   // 場のカードが変わったときだけ描き直す（毎回作り直すと、出たときのアニメーションが状態更新のたびに繰り返されるため）
   if (!fxFieldChanged(state)) return;
   const wrap = $('#field-cards');
@@ -725,6 +907,8 @@ function renderTimer(state) {
   indicator.classList.toggle('mine', mine && !state.pendingAction);
   if (state.ended) {
     indicator.textContent = 'ゲーム終了';
+  } else if (state.confirm) {
+    indicator.textContent = state.myConfirm ? '内容を確かめてください' : '確認待ち';
   } else if (state.pendingAction) {
     indicator.textContent = '特殊効果処理中';
   } else {
@@ -732,8 +916,8 @@ function renderTimer(state) {
   }
 
   clearInterval(timerInterval);
-  const deadline = state.pendingAction ? state.pendingAction.deadline : state.turnDeadline;
-  const totalMs = state.pendingAction ? 60000 : 60000;
+  const deadline = state.confirm ? state.confirm.deadline : (state.pendingAction ? state.pendingAction.deadline : state.turnDeadline);
+  const totalMs = state.confirm ? 30000 : 60000;
   const fill = $('#timer-fill');
   function tick() {
     if (!deadline) { fill.style.width = '100%'; fill.classList.remove('urgent'); return; }
@@ -1100,7 +1284,7 @@ window.addEventListener('resize', scheduleHandRelayout);
 window.addEventListener('orientationchange', scheduleHandRelayout);
 
 function updateActionButtons(state) {
-  const myTurn = state.currentPlayerId === myPlayerId && !state.pendingAction && !state.ended;
+  const myTurn = state.currentPlayerId === myPlayerId && !state.pendingAction && !state.confirm && !state.ended;
   const me = state.players.find((p) => p.id === myPlayerId);
   const canAct = myTurn && me && me.status === 'active';
   const hasSelection = selectedCardIds.size > 0;
@@ -1114,9 +1298,11 @@ function updateActionButtons(state) {
   const infoText = $('#hand-info-text');
   const clearBtn = $('#btn-clear-sel');
   if (!inSpecialMode) {
-    infoText.textContent = selectedCardIds.size > 0
-      ? `${selectedCardIds.size}枚 選択中`
-      : (canAct ? 'カードをタップして選択' : `手札 ${state.myHand.length}枚`);
+    infoText.textContent = !me
+      ? '観戦中（次の対戦から参加します）'
+      : selectedCardIds.size > 0
+        ? `${selectedCardIds.size}枚 選択中`
+        : (canAct ? 'カードをタップして選択' : `手札 ${state.myHand.length}枚`);
     clearBtn.classList.toggle('hidden', selectedCardIds.size === 0);
   } else {
     const pa = state.pendingAction;
@@ -1153,8 +1339,13 @@ document.addEventListener('keydown', (e) => {
   if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
   if ($('#screen-game').classList.contains('hidden')) return;
   if (e.target && e.target.closest && e.target.closest('input, textarea, select')) return;
-  if (document.querySelector('.modal:not(.hidden)')) return;
   const key = e.key.toLowerCase();
+  if (key === 'enter' && !$('#modal-confirm').classList.contains('hidden')) {
+    e.preventDefault();
+    $('#btn-confirm-ok').click();
+    return;
+  }
+  if (document.querySelector('.modal:not(.hidden)')) return;
   if (key === 'enter') {
     const btn = $('#btn-play');
     if (!btn.disabled && !btn.classList.contains('hidden')) { e.preventDefault(); btn.click(); }
@@ -1359,7 +1550,9 @@ function toggleExchangeCard(cardId, count) {
 
 function renderExchangeModal(state, pending) {
   const target = state.players.find((p) => p.id === pending.targetId);
-  $('#exchange-desc').textContent = `${target ? target.name : ''} さんへ返すカードを${pending.count}枚、下の手札から選んでください（${exchangeSelected.length}/${pending.count}枚 選択中）`;
+  const received = state.exchangeReceived || [];
+  const gotText = received.length > 0 ? `${target ? target.name : ''} さんから ${cardsText(received)} を受け取りました。` : '';
+  $('#exchange-desc').textContent = `${gotText}${target ? target.name : ''} さんへ返すカードを${pending.count}枚、下の手札から選んでください（${exchangeSelected.length}/${pending.count}枚 選択中）`;
   const wrap = $('#exchange-cards');
   wrap.innerHTML = '';
   for (const cardId of exchangeSelected) {
@@ -1390,7 +1583,7 @@ function renderResult(state) {
   const list = $('#result-list');
   list.innerHTML = '';
   for (const r of state.finalRanking) {
-    const li = el('li', r.id === myPlayerId ? 'me' : '', `${r.rank}位　${r.name}${r.status !== 'finished' ? '（' + (r.status === 'foul' ? '反則負け' : '離脱') + '）' : ''}`);
+    const li = el('li', r.id === myPlayerId ? 'me' : '', `${r.rank}位　${r.name}${r.status !== 'finished' ? '（' + (STATUS_LABEL[r.status] || '離脱') + '）' : ''}`);
     list.appendChild(li);
   }
   fxDecorateResult(state, list); // 初めて表示したときだけ、下の順位から順に発表して紙吹雪を降らせる
